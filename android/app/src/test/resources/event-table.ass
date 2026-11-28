@@ -1,0 +1,22 @@
+[Script Info]
+Title: Event table regression
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:02.00,A,,0,0,0,,{\b1}漢😀\N字, comma
+Dialogue: 1,0:00:01.00,0:00:02.00,A,,0,0,0,,かん
+Dialogue: 0,0:00:01.2349,0:00:02.50,A,,0,0,0,,replacement\ntext\h!
+Comment: 0,0:00:00.00,0:00:05.00,A,,0,0,0,,not shown
+Dialogue: 0,0:00:01.00,0:00:03.00,A,,0,0,0,,unowned
+Dialogue: 0,bad,0:00:03.00,A,,0,0,0,,bad start
+Dialogue: 0,0:00:00.50,bad,A,,0,0,0,,bad end
+Dialogue: 0,0:00:02.00,0:00:03.00,A,,0,0,0,,next
+[Other]
+Dialogue: 0,0:00:00.00,0:00:01.00,A,,0,0,0,,not an event
+[events]
+Format: Start, End, Text
+Dialogue: 0:00:03.00,0:00:04.00,reordered, comma
+Format: layer, start, end, style, name, marginl, marginr, marginv, effect, text
+Dialogue: 0,0:00:04.00,0:00:05.00,A,,0,0,0,,lowercase legacy
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:01:02.34,0:01:03.00,A,,0,0,0,,late
+Dialogue: 0,0:00:02.00,0:00:02.00,A,,0,0,0,,empty duration

@@ -187,7 +187,7 @@ class PeopleNameTests(unittest.TestCase):
             ass.save(path)
             raw = path.read_bytes()
             sizes[fmt] = {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
-        self.assertEqual(sizes["label"], {"bytes": 140505, "sha256": "9dfc755c010b327f817a47dea1b8818ab4f2f731b73ca7e107df9f9a838abdcd"})  # 0.20.0: song translation lines one layer above the original (was 0.10.8)
+        self.assertEqual(sizes["label"], {"bytes": 140505, "sha256": "11b7427e8572dc76fe05ee5885ab1db94cd04b9f27d0bd6b85ff39c16b3f9d09"})  # 0.20.0: song translation lines one layer above the original (was 0.10.8); 0.34.4: 479 JP furigana \pos x move by at most ±2 px (reading ink centred)
         self.assertEqual(hashes(), before)
         print("D1c soma fresh merge: " + json.dumps(sizes) + "; original_unchanged=True")
 

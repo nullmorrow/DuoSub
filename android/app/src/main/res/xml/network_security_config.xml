@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Dynamic LAN peers cannot be expressed as static Android domain entries.
+         TabletClient pins a private LAN IP and rejects every redirect. -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

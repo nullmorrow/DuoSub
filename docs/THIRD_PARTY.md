@@ -6,6 +6,10 @@
 | PySide6 6.11 / Qt 6.11 | 原生界面 | LGPLv3（也有 GPL/商业） | 本机已装（pip） | 动态链接、允许用户替换 Qt 库；随附许可证 |
 | libmpv（mpv git 3186d369f9） | 视频/音频播放、libass 实时字幕 | GPLv2+（此构建按 GPL 对待） | 用户同意后从 shinchiro/mpv-winbuild-cmake 下载，见 `third_party/mpv/SOURCE.md` | 分发时需遵守 GPL：随附许可证、提供源码获取方式；SubKit 自身许可证需与 GPL 兼容 |
 | ffmpeg（chocolatey 构建） | 音频解码（波形）、libass 测量 | GPL 构建（外部进程调用，不链接） | 本机已装 | 不随程序分发；用户自装或另行说明 |
+| libass 0.17.4（Android 静态库） | 平板 ASS 字幕渲染 | ISC | android/native/build_libass.py 从固定上游源码构建；SHA-256 校验 | 随附 COPYING 和版权声明；字体由电脑提供 |
+| FreeType 2.15.0（Android 静态库） | 字形栅格化 | FTL（FreeType License；上游另提供 GPLv2 选项） | 同上；禁用 PNG/Brotli/bzip2，使用内部 zlib | 采用 FTL 时随附 docs/FTL.TXT 并按要求署名；内部 zlib 许可见源码 src/gzip/zlib.h |
+| FriBidi 1.0.18（Android 静态库） | Unicode 双向文字排序 | LGPL-2.1-or-later | 同上 | 随附 COPYING、提供对应源码和修改说明；静态分发须提供可与修改版库重新链接的材料 |
+| HarfBuzz 15.0.0（Android 静态库） | 字体塑形 | MIT | 同上；关闭 GLib/ICU/Cairo、子集与 raster/vector/GPU 库 | 随附 COPYING 和版权声明 |
 | SudachiPy 0.6 + sudachidict_full | 日文分词与读音 | Apache-2.0 | 本机已装 | 随附许可证 |
 | fugashi + unidic-lite | 读音回退 | MIT / BSD | 本机已装 | |
 | sentence-transformers + LaBSE | 可选：中日语义相似度 | Apache-2.0 | 本机已有缓存；**不自动下载** | 用户明确开启才使用 |

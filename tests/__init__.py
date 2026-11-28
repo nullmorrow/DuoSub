@@ -5,9 +5,14 @@ collection started on a worker thread can delete GUI-thread Qt objects and deadl
 """
 
 import gc
+import os
+import tempfile
 import unittest
 
 gc.disable()
+# Tests that start the application must not write run logs into the user's %LOCALAPPDATA%\DuoSub\logs
+# (they read as stalls and unclean ends of real sessions); an explicit SUBKIT_LOG_DIR still wins.
+TEST_LOG_DIR = os.environ.setdefault("SUBKIT_LOG_DIR", os.path.join(tempfile.gettempdir(), "duosub-test-logs"))
 _run = unittest.TestCase.run
 _count = [0]
 

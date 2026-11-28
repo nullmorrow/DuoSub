@@ -473,15 +473,16 @@ class RubyGenerator:
                 r, rx, ry = ratio.get(id(p), (1.0, 1.0, 1.0))
                 tb = (box_top + ink_top[id(p)] - self.gap) if id(p) in ink_top else target_bottom
                 y = tb + (lh_r - r_ink_bottom) * r * ry
-                x = it.x
+                rb = ruby_ink[id(p)]
+                # The layout centres the reading's ink (its width is ink width) at it.x, but \an2 centres the
+                # advance box; kana such as く or り sit off-centre in their frame, so shift by the ink offset.
+                x = it.x - (rb.cx - self.m.playres_x / 2) * r * rx * it.scale / 100
                 if vertical:
                     span = [b for b in boxes[p.start:p.end] if b is not None]
-                    rb = ruby_ink[id(p)]
                     if vertical[0] % 360 == 90:
                         y = box_top + max(b.y1 for b in span) + self.gap + (st_base.outline if st_base else 0) + r_out + (lh_r - rb.y0) * r * ry
                     else:
                         y = box_top + min(b.y0 for b in span) - self.gap - (st_base.outline if st_base else 0) - r_out + (lh_r - rb.y1) * r * ry
-                    x -= (rb.cx - self.m.playres_x / 2) * r * rx * it.scale / 100
                 if j.offset:
                     y += (1 if vertical and vertical[0] % 360 == 90 else -1) * j.offset * self.m.playres_y / 1080.0
                 w = max(1.0, (it.width - 2 * r_out) * it.scale / 100.0)
@@ -523,7 +524,7 @@ class RubyGenerator:
                 txt = "{" + "".join(tags) + follow + line_tags + "}" + (p.k_text or p.reading)
                 j.out.append(ev.copy(kind="Dialogue", style=j.ruby_style, effect=j.effect, text=txt, name=""))
                 j.placements.append((p, it.x, it.scale, it.overlap))
-                j.geoms.append({"ann": p.tag, "x": round(x, 2), "y": round(y, 2), "w": round(w, 2),
+                j.geoms.append({"ann": p.tag, "x": round(x if vertical else it.x, 2), "y": round(y, 2), "w": round(w, 2),
                                 "h": round(lh_r * r * ry, 2), "base_start": p.start, "base_end": p.end})
                 if vertical:
                     rb = ruby_ink[id(p)]

@@ -222,7 +222,7 @@ class LanguageRules(unittest.TestCase):
         ass, _ = ep.build_export(name_format="label")
         ass.save(self.path / "before.ass")
         self.assertEqual(hashlib.sha256((self.path / "before.ass").read_bytes()).hexdigest(),
-                         "f4e1d14b93d23e27ef2de064cc075cc0c8dc0b252aa938c157bf455e4b45af8e")  # 0.20.0: song translation lines one layer above the original (was 0.10.8)
+                         "b03fa1ed0e52480774da57e64dc0738661cf4194a36a73263cdf3df2e33c5f96")  # 0.20.0: song translation lines one layer above the original (was 0.10.8); 0.34.4: 479 JP furigana \pos x move by at most ±2 px (reading ink centred)
         count = itertools.count(1)
         def ids(prefix):
             return prefix + format(next(count), "020x")
@@ -249,7 +249,7 @@ class LanguageRules(unittest.TestCase):
         ass, _ = ep.build_export(name_format="label")
         ass.save(self.path / "merged.ass")
         data = (self.path / "merged.ass").read_bytes()
-        self.assertEqual(hashlib.sha256(data).hexdigest(), "9dfc755c010b327f817a47dea1b8818ab4f2f731b73ca7e107df9f9a838abdcd")  # 0.20.0: song translation lines one layer above the original (was 0.10.8)
+        self.assertEqual(hashlib.sha256(data).hexdigest(), "11b7427e8572dc76fe05ee5885ab1db94cd04b9f27d0bd6b85ff39c16b3f9d09")  # 0.20.0: song translation lines one layer above the original (was 0.10.8); 0.34.4: 479 JP furigana \pos x move by at most ±2 px (reading ink centred)
         print(f"C3 soma: unchanged document apart from {linked} D1a speaker links "
               f"({len(doc.groups)} groups/{len(doc.members)} members); "
               f"merged export {len(data)} bytes, SHA256={hashlib.sha256(data).hexdigest()}")

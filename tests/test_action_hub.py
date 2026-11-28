@@ -121,6 +121,7 @@ class WindowHubTests(unittest.TestCase):
             "act_remove_episode": "episode.remove", "act_docks_right": "view.dock_reset",
             "act_watch_speaker": "watch.speakers", "act_watch_frames": "watch.frames",
             "act_watch_frame_color": "watch.frame_color", "act_hide_period": "display.hide_period",
+            "act_watch_pause_border": "watch.pause_border", "act_watch_pause_border_color": "watch.pause_border_color",
         }
         for name, action_id in aliases.items():
             self.assertIs(getattr(w, name), w.action_hub.action(action_id), name)
@@ -225,11 +226,12 @@ class WindowHubTests(unittest.TestCase):
             "file.export_review_list": "_export_review_list", "file.quit": "close",
             "project.template": "change_template", "project.pinyin_settings": "_pinyin_settings",
             "project.ruby_settings": "_ruby_settings", "project.words": "_project_readings",
-            "tools.passage_library": "_passage_library", "tools.clear_cache": "_clear_layout_cache",
+            "tools.tablet": "_tablet_dialog", "tools.passage_library": "_passage_library", "tools.clear_cache": "_clear_layout_cache",
             "edit.undo": "undo", "edit.redo": "redo", "watch.transform": "_start_transform",
             "edit.delete_member": "delete_member", "group.delete": "delete_selected",
             "episode.add": "add_episode", "episode.remove": "remove_episode", "episode.merge": "merge",
             "episode.reanalyse": "reanalyze", "episode.source_copies": "_source_copies",
+            "episode.tablet_preview": "_tablet_preview_video",
             "episode.video_links": "_video_links", "tools.brackets_to_text": "brackets_to_text",
             "tools.check": "check", "tools.check_fonts": "check_episode_fonts",
             "tools.font_library": "_choose_font_library", "tools.check_selfref": "check_self_references",
@@ -238,6 +240,7 @@ class WindowHubTests(unittest.TestCase):
             "time.dialogue_align": "_start_dialogue_align", "play.toggle": "toggle_play",
             "play.group": "play_group", "group.confirm_next": "confirm_next",
             "watch.frame_color": "_choose_frame_color", "view.dock_reset": "_dock_panels_right",
+            "watch.pause_border_color": "_choose_pause_border_color",
             "display.punctuation": "_open_punctuation_menu", "display.replacements": "_open_replacements",
             "help.manual": "show_help", "help.about": "show_about", "view.karaoke": "toggle_karaoke_mode",
         }
@@ -271,6 +274,7 @@ class WindowHubTests(unittest.TestCase):
                 routed[f"k.{kind}_{scope}"] = ("_k_action", (f"{kind}:{scope}",))
         toggled = {"tools.private": "_set_private_enabled", "play.step_mode": "_set_step_playback",
                    "watch.speakers": "_speaker_display_changed", "watch.frames": "_frame_display_changed",
+                   "watch.pause_border": "_pause_border_changed",
                    "display.hide_period": "_toggle_hide_period"}
         methods = set(direct.values()) | {v[0] for v in routed.values()} | set(toggled.values())
         with ExitStack() as stack:

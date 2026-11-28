@@ -20,7 +20,7 @@ import sys
 import threading
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 TOOLS = ("ffmpeg", "ffprobe")
 
@@ -87,7 +87,8 @@ class KillableRun:
                 raise CancelledError()
 
     def run(self, cmd: Sequence[str], *, cwd: str | None = None, timeout: float | None = None,
-            text: bool = False, check: bool = False, capture_output: bool = True) -> subprocess.CompletedProcess:
+            text: bool = False, check: bool = False, capture_output: bool = True,
+            stdout_callback: Callable[[Any], None] | None = None) -> subprocess.CompletedProcess:
         cmd = [str(c) for c in cmd]
         if cmd and cmd[0] in TOOLS:
             cmd[0] = tool(cmd[0])
@@ -100,7 +101,10 @@ class KillableRun:
         try:
             with process:
                 try:
-                    stdout, stderr = process.communicate(timeout=timeout)
+                    if stdout_callback is None:
+                        stdout, stderr = process.communicate(timeout=timeout)
+                    else:
+                        stdout, stderr = _read_output(process, stdout_callback, timeout)
                 except BaseException:
                     process.kill()
                     process.communicate()
@@ -115,3 +119,36 @@ class KillableRun:
         finally:
             with self._lock:
                 self._process = None
+
+
+def _read_output(process, callback, timeout):
+    """Drain both pipes while delivering progress, and join readers before closing pipes."""
+    output, errors, failures = [], [], []
+
+    def read_stdout():
+        try:
+            for line in iter(process.stdout.readline, "" if process.text_mode else b""):
+                output.append(line)
+                callback(line)
+        except BaseException as error:
+            failures.append(error)
+            process.kill()
+
+    def read_stderr():
+        errors.append(process.stderr.read())
+
+    readers = [threading.Thread(target=read_stdout), threading.Thread(target=read_stderr)]
+    for reader in readers:
+        reader.start()
+    try:
+        process.wait(timeout=timeout)
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+        for reader in readers:
+            reader.join()
+    if failures:
+        raise failures[0]
+    empty = "" if process.text_mode else b""
+    return empty.join(output), empty.join(errors)

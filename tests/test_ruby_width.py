@@ -34,7 +34,7 @@ def job_layout(percent=150, *, scale=None, text="妹", width=96, base_width=48):
                   [RubyPiece(0, len(text), "いもうと", scale=scale)], max_width_percent=percent)
     boxes = [Box(960-base_width/2+i*base_width/len(text), 960-base_width/2+(i+1)*base_width/len(text), 5, 50)
              for i in range(len(text))]
-    gen._layout_job(job, boxes, [Box(0, width, 0, 24)])
+    gen._layout_job(job, boxes, [Box(960-width/2, 960+width/2, 0, 24)])   # text_boxes centres readings at mid-screen
     return job
 
 

@@ -407,6 +407,7 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         self._act(m, "episode.video_links", self._video_links)
         self._act(m, "episode.source_copies", self._source_copies)
+        self._act(m, "episode.tablet_preview", self._tablet_preview_video)
         self._act(m, "episode.reanalyse", self.reanalyze)
         self._act(m, "episode.merge", self.merge)
         m.addSeparator()
@@ -608,11 +609,22 @@ class MainWindow(QMainWindow):
         self.act_watch_frame_color = self._action("watch.frame_color")
         self.act_watch_frame_color.triggered.connect(self._choose_frame_color)
         m.addAction(self.act_watch_frame_color)
-        from .watch import FRAME_DEFAULT, ass_rgb
+        self.act_watch_pause_border = self._action("watch.pause_border")
+        self.act_watch_pause_border.setCheckable(True)
+        self.act_watch_pause_border.setChecked(self.settings.value("watch/pause_border", True, type=bool))
+        self.act_watch_pause_border.toggled.connect(self._pause_border_changed)
+        m.addAction(self.act_watch_pause_border)
+        self.act_watch_pause_border_color = self._action("watch.pause_border_color")
+        self.act_watch_pause_border_color.triggered.connect(self._choose_pause_border_color)
+        m.addAction(self.act_watch_pause_border_color)
+        from .watch import FRAME_DEFAULT, PAUSE_BORDER_DEFAULT, ass_rgb
 
         self.watch.frames_visible = self.act_watch_frames.isChecked()
         saved_colour = str(self.settings.value("watch/frame_color", FRAME_DEFAULT))
         self.watch.frame_color = ass_rgb(saved_colour if QColor(saved_colour).isValid() else FRAME_DEFAULT)
+        self.watch.pause_border = self.act_watch_pause_border.isChecked()
+        saved_colour = str(self.settings.value("watch/pause_border_color", PAUSE_BORDER_DEFAULT))
+        self.watch.pause_border_color = ass_rgb(saved_colour if QColor(saved_colour).isValid() else PAUSE_BORDER_DEFAULT)
         m = self._menu(mb, "显示规则(&D)", "display-rules")
         self.display_menu = m
         self.act_hide_period = self._action("display.hide_period")
@@ -708,6 +720,7 @@ class MainWindow(QMainWindow):
         correction = self._menu(m, "原字幕修正", "add-episode")
         self.act_brackets = self._act(correction, "tools.brackets_to_text", self.brackets_to_text)
         m.addSeparator()
+        self._act(m, "tools.tablet", self._tablet_dialog)
         self._act(m, "tools.shortcuts", self._shortcuts_dialog)
         m.addSeparator()
         m = self._menu(m, "高级", "fonts")
@@ -1383,6 +1396,8 @@ class MainWindow(QMainWindow):
             "观剧模式显示说话人": "在观剧画面中显示说话人，点击可指定人物。",
             "暂停时显示字幕外框": "观剧模式暂停时，在选中和鼠标指着的字幕周围画框。",
             "字幕外框颜色": "选择观剧模式暂停时选中字幕外框的颜色。",
+            "暂停时显示画面边框": "F10 / F11 暂停时沿画面最外侧画一圈边框，一眼看出是否在暂停。",
+            "画面边框颜色": "选择 F10 / F11 暂停时画面边框的颜色。",
             "卡拉 OK": "F9 切换卡拉 OK 布局，只看歌曲；点拍播放，再按一次返回原布局。",
             "说话人按：原声 / 翻译": "选择说话人名字使用的语言。",
             "原文、人物面板放回右侧": "把原文、人物面板打开并停靠回当前布局的右侧。",
@@ -1817,6 +1832,8 @@ class MainWindow(QMainWindow):
         self.people.set_context(self.project, s)
         s.changed.connect(self._on_changed)
         s.previewReady.connect(self._on_preview)
+        if getattr(self, "tablet", None) is not None:
+            self.tablet.attach(s)
         s.status.connect(self._on_session_status)
         s.busy.connect(self._on_busy)
         s.saved.connect(self._on_session_saved)
@@ -3005,6 +3022,28 @@ class MainWindow(QMainWindow):
         self.watch.frame_color = ass_rgb(hex_rgb)
         self.watch.redraw()
 
+    def _pause_border_changed(self, on):
+        self.settings.setValue("watch/pause_border", on)
+        self.watch.pause_border = bool(on)
+        self.watch.redraw()
+
+    def _choose_pause_border_color(self):
+        from PySide6.QtWidgets import QColorDialog
+
+        from .watch import PAUSE_BORDER_DEFAULT
+
+        current = QColor(str(self.settings.value("watch/pause_border_color", PAUSE_BORDER_DEFAULT)))
+        chosen = QColorDialog.getColor(current, self, "画面边框颜色")
+        if chosen.isValid():
+            self._apply_pause_border_color(chosen.name().upper())
+
+    def _apply_pause_border_color(self, hex_rgb: str) -> None:
+        from .watch import ass_rgb
+
+        self.settings.setValue("watch/pause_border_color", hex_rgb)
+        self.watch.pause_border_color = ass_rgb(hex_rgb)
+        self.watch.redraw()
+
     def _speaker_display_changed(self, on):
         self.settings.setValue("watch/speakers", on)
         self.watch.redraw()
@@ -3600,6 +3639,9 @@ class MainWindow(QMainWindow):
             return False
         if not self.session:
             return False
+        if getattr(self.session.editor.history, "_active", None) is not None:
+            fn()
+            return True
         try:
             fn()
         except Exception as exc:
@@ -4277,21 +4319,16 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(message, 8000)
 
     def _reading_candidates(self, mid: str, rng, candidates: list[str]) -> list[str]:
-        from subkit.core.readings import visible_map
-        from subkit.reading.dictionary import ReadingDict
+        from subkit.core.reading_candidates import reading_candidates
 
-        if rng is None or self.session.doc.members[mid].lang.lower().split("-")[0] != "ja":
-            return candidates
-        text = visible_map(self.session.doc.members[mid])[0].text
-        a, b = rng
-        history = ReadingDict.load(self.project.dict_path("readings")).typed_readings(text[a:b])
-        return list(dict.fromkeys(candidates + history + self._engine().dictionary_readings(text, a, b)))
+        return reading_candidates(self.session.doc.members[mid], rng, candidates,
+                                  self.project.dict_path("readings"), self._engine)
 
     def _merged_reading_candidates(self, mid: str, text: str, a: int, b: int) -> list[str]:
-        from subkit.textutil import kata_to_hira
+        from subkit.core.reading_candidates import merged_reading_candidates
 
-        lexicon = [kata_to_hira(r) for r in self._engine().analyzer.lookup_readings(text[a:b])]
-        return self._reading_candidates(mid, (a, b), lexicon)
+        return merged_reading_candidates(self.session.doc.members[mid], text, a, b,
+                                         self.project.dict_path("readings"), self._engine)
 
     def _remember_typed_reading(self, surface: str, reading: str) -> None:
         from subkit.reading.dictionary import ReadingDict
@@ -4301,7 +4338,7 @@ class MainWindow(QMainWindow):
         except (OSError, ValueError) as exc:
             self.statusBar().showMessage(f"手打读音未能记入工程词库：{exc}", 8000)
 
-    def _apply_reading(self, mid: str, rng, reading: str, scope: int, *, aid: Optional[str] = None) -> None:
+    def _apply_reading(self, mid: str, rng, reading: str, scope: int, *, aid: Optional[str] = None, ask_rule: bool = True) -> None:
         """A reading chosen in the popup: here (set / one annotation over the range), or as an episode / project
         rule after a preview of every place it changes."""
         from subkit.core.readings import visible_map
@@ -4317,7 +4354,7 @@ class MainWindow(QMainWindow):
         if scope == 0 or rng is None:
             return
         surface = visible_map(s.doc.members[mid])[0].text[rng[0]:rng[1]]
-        self._apply_rule(surface, reading, project=(scope == 2))
+        self._apply_rule(surface, reading, project=(scope == 2), ask=ask_rule)
 
     def _rule_preview(self, surface: str, reading: str) -> tuple[list[str], list[str], list[str]]:
         """Where a reading rule would change something in this episode: (members to refresh, lines that change,
@@ -4348,7 +4385,7 @@ class MainWindow(QMainWindow):
                     mids.append(mid)
         return mids, changes, kept
 
-    def _apply_rule(self, surface: str, reading: str, *, project: bool) -> None:
+    def _apply_rule(self, surface: str, reading: str, *, project: bool, ask: bool = True) -> None:
         mids, changes, kept = self._rule_preview(surface, reading)
         scope = "整个工程（写进工程词库）" if project else "这一集（本集读音规则）"
         msg = [f"「{surface}」→ {reading}，范围：{scope}", f"本集会更新 {len(changes)} 处自动读音："]
@@ -4359,7 +4396,7 @@ class MainWindow(QMainWindow):
         if project:
             msg.append("其他集：以后合并或刷新自动读音时使用这条规则。")
         msg.append("\n应用吗？（本集的更新可以 Ctrl+Z 撤销" + ("；工程规则可在「注音 → 工程词语与分词规则…」修改或删除）" if project else "）"))
-        r = QMessageBox.question(self, APP_NAME, "\n".join(msg))
+        r = QMessageBox.question(self, APP_NAME, "\n".join(msg)) if ask else QMessageBox.StandardButton.Yes
         if r != QMessageBox.StandardButton.Yes:
             self.player.message("只改了这里，没有加规则")
             return
@@ -4477,6 +4514,7 @@ class MainWindow(QMainWindow):
         if on:
             self._remember_edit_layout()
         self.watch_mode = on
+        self.watch.watch_mode = on                       # the paused-picture border belongs to F10 / F11 only
         self.watch.redraw()
         self.action_hub.set_scene("watch" if on else "main")
         if not on:
@@ -6002,6 +6040,45 @@ class MainWindow(QMainWindow):
             self._inline.ruby.rules = rules
             self._inline.refresh()
 
+    def _tablet_videos(self):
+        from .tablet_video import TabletVideos
+
+        if getattr(self, "_tablet_video", None) is None:
+            self._tablet_video = TabletVideos(self)
+        return self._tablet_video
+
+    def _tablet_preview_video(self) -> None:
+        from .views.tablet_dialog import PreviewVideoDialog
+
+        if self.project is None or self._episode_job is not None:
+            return
+        videos = self._tablet_videos()
+        dialog = PreviewVideoDialog(self.settings, self)
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            values = dialog.values()
+            self.settings.setValue("tablet/video_mode", values["mode"])
+            self.settings.setValue("tablet/video_size", values["size"])
+            ids = self.project.episode_ids() if dialog.season.isChecked() else [self.ep_box.currentText()]
+            videos.start(ids, values)
+        except Exception as exc:
+            QMessageBox.warning(self, APP_NAME, str(exc))
+        finally:
+            dialog.deleteLater()
+
+    def _tablet_dialog(self) -> None:
+        from .tablet import TabletBackend
+        from .views.tablet_dialog import TabletDialog
+
+        if getattr(self, "tablet", None) is None:
+            self.tablet = TabletBackend(self)
+        if getattr(self, "_tablet_window", None) is None:
+            self._tablet_window = TabletDialog(self.tablet, self.settings, self)
+        self._tablet_window.show()
+        self._tablet_window.raise_()
+        self._tablet_window.activateWindow()
+
     def closeEvent(self, e) -> None:  # noqa: N802
         if self._export_job is not None:
             self._export_job.cancel()
@@ -6038,7 +6115,13 @@ class MainWindow(QMainWindow):
             self._closing = False
             e.ignore()
             return
+        if getattr(self, "_tablet_video", None) is not None and not self._tablet_video.stop():
+            self.statusBar().showMessage("正在取消平板预览视频，请稍后关闭。")
+            e.ignore()
+            return
         self._closing = True
+        if getattr(self, "tablet", None) is not None:
+            self.tablet.stop()
         if self.watch_mode:
             self.set_watch_mode(False)
         self.watch.stop_warm()

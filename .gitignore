@@ -14,6 +14,7 @@
 !/docs/
 !/tools/
 !/third_party/
+!/android/
 !/test_projects/
 /docs/*
 !/docs/manual/
@@ -37,6 +38,8 @@
 !/docs/LOCAL-SETUP.md
 !/docs/LYRICS.md
 !/docs/PASSAGES.md
+!/docs/TABLET.md
+!/docs/TABLET-PROTOCOL.md
 !/docs/TEMPLATE_PREVIEW.md
 !/docs/THIRD_PARTY.md
 !/docs/UX.md

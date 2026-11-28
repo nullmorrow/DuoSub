@@ -96,15 +96,18 @@ class CrashLogTest(unittest.TestCase):
 
     def test_stalls_are_measured_noted_and_reported_in_health(self):
         clock = Clock()
-        log = self.start(clock=clock)
+        log = self.start(clock=clock, watch_s=None)
         clock.now += 30
         log.heartbeat()                        # first beat: start-up time is not a stall
         clock.now += 1.0
         log.heartbeat()                        # on time
         clock.now += 1.0 + 7.5
+        self.assertFalse(log.check_stall())    # too short for a dump
         log.heartbeat()                        # 7.5 s late
         clock.now += 1.0 + 40
-        log.heartbeat()                        # long enough for the faulthandler dump
+        self.assertTrue(log.check_stall())     # long enough for the watchdog dump ...
+        self.assertFalse(log.check_stall())    # ... written once per stall
+        log.heartbeat()
         with patch.object(crash_log, "process_health", return_value={"private_mb": 2000, "handles": 5300}):
             log.health()
             log.health()
@@ -116,6 +119,55 @@ class CrashLogTest(unittest.TestCase):
         self.assertIn("private_mb 2000, handles 5300", health[0])
         self.assertIn("longest stall 40000 ms", health[0])
         self.assertIn("longest stall 0 ms", health[1])     # the maximum restarts each minute
+
+    def test_watchdog_thread_writes_every_stack_while_the_gui_thread_is_blocked(self):
+        clock = Clock()
+        log = self.start(clock=clock, watch_s=0.02)
+        release = threading.Event()
+
+        def preview_worker_waits():
+            release.wait(10)
+
+        worker = threading.Thread(target=preview_worker_waits, name="preview-worker")
+        worker.start()
+        self.addCleanup(worker.join)
+        self.addCleanup(release.set)
+        log.heartbeat()                        # the GUI thread was alive here ...
+        clock.now += crash_log.STALL_DUMP_S + 5    # ... and then stopped responding
+        fault = self.folder / crash_log.FAULT_NAME
+        for _ in range(500):                   # the GUI thread is "blocked" here, in this loop
+            if "preview_worker_waits" in fault.read_text(encoding="utf-8"):
+                break
+            threading.Event().wait(0.01)
+        text = fault.read_text(encoding="utf-8")
+        self.assertIn("GUI thread has not responded for 35 s", text)
+        self.assertIn("Thread preview-worker", text)
+        self.assertIn("in preview_worker_waits", text)
+        self.assertIn("(GUI):", text)
+        self.assertIn("test_watchdog_thread_writes_every_stack", text)
+        self.assertNotIn("duosub-stall-watch", text)    # the watchdog leaves itself out
+        log.heartbeat()
+        self.assertIn("did not respond for 34.0 s; stacks in fault.log", self.text())
+        log.close()
+        self.assertFalse(any(t.name == "duosub-stall-watch" for t in threading.enumerate()))
+
+    def test_crash_handler_dumps_only_the_crashing_thread(self):
+        with patch.object(crash_log.faulthandler, "enable") as enable,                 patch.object(crash_log.faulthandler, "dump_traceback_later") as later:
+            log = crash_log.CrashLog(self.parent, self.folder, watch_s=None)
+            log.heartbeat()
+            log._fault.flush()
+            log.close()
+        if self.fault_was_enabled and sys.stderr is not None:
+            faulthandler.enable(sys.stderr)    # the patched enable could not restore the runner's handler
+        self.assertEqual(enable.call_args_list[0].kwargs, {"all_threads": False})
+        later.assert_not_called()               # walks running threads without the GIL: crashed DuoSub twice
+
+    def test_test_runs_keep_their_logs_out_of_the_user_folder(self):
+        import tests
+        self.assertTrue(os.environ.get("SUBKIT_LOG_DIR"))
+        self.assertNotEqual(Path(os.environ["SUBKIT_LOG_DIR"]).resolve(),
+                            (Path(os.environ.get("LOCALAPPDATA", "~")) / "DuoSub" / "logs").resolve())
+        self.assertTrue(tests.TEST_LOG_DIR)
 
     @unittest.skipUnless(os.name == "nt", "Windows process counters")
     def test_process_health_reads_real_counters(self):

@@ -37,10 +37,12 @@ from .transform_tool import Drag, TransformMember, TransformTool
 
 OV_GHOST, OV_SELECT, OV_HOVER, OV_DRAG, OV_TRANSFORM, OV_BAR = 5, 10, 11, 12, 13, 20
 OV_SPEAKER = 14
+OV_PAUSE_BORDER = 4             # under every other overlay (frames, progress bar)
 SELECT_COLOR = "&HFFA63E&"      # #3ea6ff (ASS colours are BGR)
 DRAG_COLOR = "&H00D7FF&"        # amber
 HOVER_COLOR = "&HFFFFFF&"
 FRAME_DEFAULT = "#3EA6FF"       # 视图 → 观剧模式选项 → 字幕外框颜色… (SELECT_COLOR as #RRGGBB)
+PAUSE_BORDER_DEFAULT = "#FF3B30"   # 视图 → 观剧模式选项 → 画面边框颜色… (red: stopped; apart from blue frames, gold drag)
 
 
 def ass_rgb(hex_rgb: str) -> str:
@@ -405,6 +407,9 @@ class WatchController(QObject):
         self.enabled = True
         self.frames_visible = True                   # 视图 → 观剧模式选项 → 暂停时显示字幕外框
         self.frame_color = SELECT_COLOR              # 视图 → 观剧模式选项 → 字幕外框颜色…
+        self.watch_mode = False                      # F10 / F11 (set by the main window)
+        self.pause_border = True                     # 视图 → 观剧模式选项 → 暂停时显示画面边框
+        self.pause_border_color = ass_rgb(PAUSE_BORDER_DEFAULT)   # 视图 → 观剧模式选项 → 画面边框颜色…
         self.transform: Optional[TransformTool] = None
         self._transform_preview: Optional[TransformTool] = None
         self._transform_only_line = False
@@ -925,7 +930,25 @@ class WatchController(QObject):
             self.request_geometry()
         self.redraw()
 
+    def pause_border_events(self) -> str:
+        """F10 / F11 while paused: a solid band along the outer edge of the video area (the whole screen in F11),
+        so a still picture is never mistaken for playback.  Empty when it should not show."""
+        w, h = float(self.player.osd.get("w") or 0), float(self.player.osd.get("h") or 0)
+        if not (self.watch_mode and self.pause_border and self.player.paused and self.player.duration
+                and w > 0 and h > 0):
+            return ""
+        t = max(4.0, round(min(w, h) * 0.006))     # 6 px on a 1080p screen
+        bands = ((0, 0, w, t), (0, h - t, w, h), (0, t, t, h - t), (w - t, t, w, h - t))
+        path = " ".join(f"m {x0:.0f} {y0:.0f} l {x1:.0f} {y0:.0f} l {x1:.0f} {y1:.0f} l {x0:.0f} {y1:.0f}"
+                        for x0, y0, x1, y1 in bands)
+        return f"{{\\an7\\pos(0,0)\\bord0\\shad0\\blur0\\1c{self.pause_border_color}\\1a&H00&\\p1}}{path}{{\\p0}}"
+
     def redraw(self) -> None:
+        border = self.pause_border_events()
+        if border:
+            self.player.overlay(OV_PAUSE_BORDER, border)
+        else:
+            self.player.clear_overlay(OV_PAUSE_BORDER)
         self._draw_missing_buttons()
         self._draw_speakers()
         if self.transform is not None:

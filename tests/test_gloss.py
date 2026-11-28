@@ -69,6 +69,18 @@ class Parser(unittest.TestCase):
             self.assertEqual(parse_glosses("国"+mark, warnings), [])
             self.assertEqual(warnings, [f"旁注写法有误：{mark}（{reason}）"])
 
+    def test_layout_probe_writes_resets_out_as_the_restored_style(self):
+        from subkit.ruby.measure import layout_tokens, style_reset
+        doc = AssDocument()
+        doc.styles = [Style.new("Default", Fontname="Arial", Fontsize=60),
+                      Style.new("Other", Fontname="Times New Roman", Fontsize=80, ScaleX=90, Bold=-1)]
+        tags = [raw for kind, raw in layout_tokens(r"{\fs24\bord1.5}{\fscx75}{\r}A{\fs30\rOther\i1}B",
+                                                   style_reset(doc, "Default")) if kind == "tags"]
+        self.assertEqual(tags, [r"{\fs24}", r"{\fscx75}",
+                                r"{\fnArial\fs60\fscx100\fscy100\fsp0\b0\i0\fe1}",
+                                r"{\fs30\fnTimes New Roman\fs80\fscx90\fscy100\fsp0\b-1\i0\fe1\i1}"])
+        self.assertEqual(layout_tokens(r"{\fs24\r}A"), [("tags", r"{\fs24}"), ("char", "A")])   # no style: dropped
+
     def test_nine_grid_signed_distance(self):
         expected = [(8, 42), (20, 42), (32, 42), (8, 30), (20, 30), (32, 30), (8, 18), (20, 18), (32, 18)]
         ink = Box(-13, 7, -5, 11)
@@ -252,6 +264,43 @@ class Export(unittest.TestCase):
         self.assertEqual([state[n].num() for n in ("fs", "frz", "fscx", "fscy")], [40, 12, 120, 130])
         self.assertEqual(line_tag(gloss.text, "org").float_args(), [123, 45])
         self.assertEqual(ass.style("Default.Gloss").fontsize, 30)
+
+    def test_reset_after_font_tags_is_measured_at_the_style_size(self):
+        # 斬赤紅之瞳 EP01: "{\fs24\bord1.5\fsp0}{\fscx75}{\r}夜襲{@注:夜襲=Night Raid;8;8}!" put the gloss on the
+        # characters because the probe dropped \r and measured 夜襲 at \fs24\fscx75.
+        doc, tpl = fixture()
+        doc.groups, doc.members = [], {}
+        tpl.styles[0].set("Outline", 0)
+        tpl.styles[0].set("Shadow", 0)
+        tpl.styles[0].set("PrimaryColour", "&H0000FF00")
+        tpl.styles.append(Style.new("Big", Fontname="Arial", Fontsize=90, PrimaryColour="&H0000FF00"))
+        texts = (r"{\an2\pos(480,400)\fs24\fsp0}{\fscx75}{\r}Hg{@注:Hg=Agj;8;6;size=24;color=#FF0000}!",
+                 r"{\an2\pos(480,400)\fs24\fscx75\rBig\bord0\shad0}Hg{@注:Hg=Agj;8;6;size=24;color=#FF0000}")
+        for i, text in enumerate(texts):
+            mid, gid = f"m{i}", f"g{i}"
+            doc.members[mid] = Member(mid, gid, "en", "original", "dialogue", (i+1)*1000, (i+1)*1000+800,
+                                      style="Default", runs=[Run(text, ins=mid, b=len(text))])
+            doc.groups.append(Group(gid, "dialogue", [mid]))
+        ass, _ = self.export(doc, tpl, opts=ExportOptions(playres=(960, 540), ruby_gap=5))
+        path = Path(self.tmp.name)
+        ass.save(path / "reset.ass")
+        proc = run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                    f"color=c=black:s=1920x1080:r=1:d={len(texts)}", "-vf",
+                    "setpts=PTS+1.4/TB,ass=reset.ass,format=rgb24", "-frames:v", str(len(texts)),
+                    "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], cwd=path, capture_output=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+        frames = np.frombuffer(proc.stdout, dtype=np.uint8).reshape(len(texts), 1080, 1920, 3)
+        for frame, text in zip(frames, texts):
+            with self.subTest(text=text):
+                def bounds(channel):
+                    yy, xx = np.where((frame[:, :, channel] >= 128) & (frame[:, :, 1-channel] < 64))
+                    self.assertGreater(len(xx), 0)
+                    return Box(xx.min()/2, (xx.max()+1)/2, yy.min()/2, (yy.max()+1)/2)
+                base, gloss = bounds(1), bounds(0)
+                self.assertGreater(base.y1 - base.y0, 40)              # rendered at the reset style's size
+                self.assertAlmostEqual(base.y0 - gloss.y1, 5 + 6, delta=1.25)
+                if "!" not in text:                                   # the whole base ink is the target
+                    self.assertAlmostEqual(gloss.cx, base.cx, delta=1.25)
 
     def test_whole_multiline_gloss_tag_run_and_merged_display(self):
         from subkit.core.display import DisplayRules

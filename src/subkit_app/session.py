@@ -150,6 +150,11 @@ class EpisodeSession(QObject):
         if self._closed:
             return
         self.dirty = True
+        # Preview reading refresh can create annotations after a split transaction.
+        # Undo removes its new member, so discard those now-orphaned suggestions.
+        for aid, annotation in list(self.doc.annotations.items()):
+            if annotation.member not in self.doc.members:
+                del self.doc.annotations[aid]
         touched = set(tx.pre_groups) | {m.group for m in (self.doc.members.get(k) for k in tx.pre_members) if m}
         if tx.people_changed or getattr(tx, "reading_rules_changed", False):
             self.engine = None
@@ -270,6 +275,8 @@ class EpisodeSession(QObject):
         return revision >= 0 and all(r in self._quiet_revisions for r in range(revision + 1, self.doc.revision + 1))
 
     def request_preview(self) -> None:
+        # Always through the debounce: besides merging bursts, the delay lets the GUI thread finish the edit
+        # before the preview thread copies the document (starting at once crashed the program, 2026-11-10).
         if not self._closed:
             self._debounce.start()
 

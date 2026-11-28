@@ -80,6 +80,7 @@ class RegistryTests(unittest.TestCase):
             "help.manual": "使用说明", "help.shortcuts": "快捷键一览", "help.changes": "版本记录",
             "help.about": "关于双语字幕工坊", "watch.speakers": "显示说话人",
             "watch.frames": "暂停时显示字幕外框", "watch.frame_color": "字幕外框颜色…",
+            "watch.pause_border": "暂停时显示画面边框", "watch.pause_border_color": "画面边框颜色…",
         }
         for action_id, text in expected.items():
             with self.subTest(action_id=action_id):

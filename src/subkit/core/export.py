@@ -663,13 +663,13 @@ def _finish_song_events(doc, events, owners, results):
 
 
 def _warn_merged_width(out, doc, results, mids, measure_cache, runner=None):
-    from ..ruby.measure import layout_tokens
+    from ..ruby.measure import layout_tokens, style_reset
 
     # An unwrapped wider probe avoids clipping at the width being checked.
     probe = AssDocument.parse(out.serialize())
     probe.set_info("PlayResX", str(out.playres[0] * 2))
-    texts = [(results[mid].event.style, "".join(raw for _kind, raw in layout_tokens(results[mid].event.text)))
-             for mid in mids]
+    texts = [(ev.style, "".join(raw for _kind, raw in layout_tokens(ev.text, style_reset(out, ev.style))))
+             for ev in (results[mid].event for mid in mids)]
     with Measurer(probe, cache_path=measure_cache, wrap_style=2, runner=runner) as measurer:
         boxes = measurer.text_boxes(texts)
     for mid, box in zip(mids, boxes):

@@ -307,6 +307,60 @@ class WatchFrames(WatchInlineQoL):
         self.assertTrue(w.act_watch_frames.statusTip() and w.act_watch_frame_color.statusTip())
 
 
+class WatchPauseBorder(WatchInlineQoL):
+    """视图 → 观剧模式选项 → 暂停时显示画面边框 / 画面边框颜色… (user 2026-11-28)."""
+
+    def border(self, *, paused=True, duration=60.0):
+        from subkit_app.watch import OV_PAUSE_BORDER
+        overlays = []
+        self.player.overlay = lambda key, text: overlays.append((key, text))
+        self.player.clear_overlay = lambda key: overlays.append((key, None))
+        self.player.paused, self.player.duration = paused, duration
+        self.watch.redraw()
+        drawn = [text for key, text in overlays if key == OV_PAUSE_BORDER]
+        self.assertEqual(len(drawn), 1)
+        return drawn[0]
+
+    def test_red_band_on_the_outer_edge_only_for_a_paused_video_in_f10_f11(self):
+        w = self.window
+        self.assertTrue(w.act_watch_pause_border.isChecked())          # on by default
+        self.watch.watch_mode = True
+        text = self.border()
+        self.assertIn(r"\1c&H303BFF&", text)                            # #FF3B30
+        self.assertIn(r"\an7\pos(0,0)\bord0\shad0", text)
+        for band in ("m 0 0 l 1920 0 l 1920 6 l 0 6", "m 0 1074 l 1920 1074 l 1920 1080 l 0 1080",
+                     "m 0 6 l 6 6 l 6 1074 l 0 1074", "m 1914 6 l 1920 6 l 1920 1074 l 1914 1074"):
+            self.assertIn(band, text)                                  # 6 px on a 1080p screen, all four sides
+        self.assertIsNone(self.border(paused=False))                    # playing: nothing
+        self.assertIsNone(self.border(duration=0.0))                    # no video loaded
+        self.watch.watch_mode = False
+        self.assertIsNone(self.border())                                # the small video in edit mode
+
+    def test_switch_colour_and_mode_follow_settings(self):
+        w = self.window
+        self.watch.watch_mode = True
+        w._apply_pause_border_color("#00C853")
+        self.assertIn(r"\1c&H53C800&", self.border())
+        self.assertEqual(w.settings.value("watch/pause_border_color"), "#00C853")
+        w.act_watch_pause_border.setChecked(False)
+        self.assertIsNone(self.border())
+        self.assertFalse(w.settings.value("watch/pause_border", True, type=bool))
+        w.act_watch_pause_border.setChecked(True)
+        self.assertIsNotNone(self.border())
+        self.assertTrue(w.act_watch_pause_border.statusTip() and w.act_watch_pause_border_color.statusTip())
+        self.assertEqual(w.act_watch_pause_border.property("help_anchor"), "watch")
+
+    def test_entering_and_leaving_watch_mode_switch_the_border(self):
+        w = self.window
+        w.watch_mode = False
+        w.set_watch_mode(True, pinned=True)
+        self.assertTrue(self.watch.watch_mode)
+        self.assertIsNotNone(self.border())
+        w.set_watch_mode(False)
+        self.assertFalse(self.watch.watch_mode)
+        self.assertIsNone(self.border())
+
+
 class WatchArrows(WatchInlineQoL):
     """User 2026-10-14: in F10/F11 ← / → jump to the previous / next group, Ctrl+← / → step a frame; F11 stays F11."""
 

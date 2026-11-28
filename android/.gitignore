@@ -1,0 +1,11 @@
+.gradle/
+.cxx/
+**/.cxx/
+**/build/
+local.properties
+/native/prebuilt/
+# Binary archive: the repository's privacy check admits no archives; regenerate it (see README).
+/gradle/wrapper/gradle-wrapper.jar
+*.jks
+*.keystore
+keystore.properties

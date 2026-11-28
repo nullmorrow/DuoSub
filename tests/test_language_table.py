@@ -126,7 +126,7 @@ class LanguageTable(unittest.TestCase):
             ass.save(path / "before.ass")
             data = (path / "before.ass").read_bytes()
             self.assertEqual(hashlib.sha256(data).hexdigest(),
-                             "f4e1d14b93d23e27ef2de064cc075cc0c8dc0b252aa938c157bf455e4b45af8e")  # 0.20.0: song translation lines one layer above the original (was 0.10.8)
+                             "b03fa1ed0e52480774da57e64dc0738661cf4194a36a73263cdf3df2e33c5f96")  # 0.20.0: song translation lines one layer above the original (was 0.10.8); 0.34.4: 479 JP furigana \pos x move by at most ±2 px (reading ink centred)
             count = itertools.count(1)
             def ids(prefix):
                 return prefix + format(next(count), "020x")
@@ -147,7 +147,7 @@ class LanguageTable(unittest.TestCase):
             ass.save(path / "merged.ass")
             merged = (path / "merged.ass").read_bytes()
             self.assertEqual(hashlib.sha256(merged).hexdigest(),
-                             "cacacb18e4a6082cafbf913cb477f45151a937c893fd767539af698d317bfcf6")  # 0.20.0: song translation lines one layer above the original (was 0.10.8)
+                             "7dd36d10d362a4e8fd10d8628d3335ced2aaee4f97c2ad72caeb9f628886410b")  # 0.20.0: song translation lines one layer above the original (was 0.10.8); 0.34.4: JP furigana \pos x only (reading ink centred)
             scratch = Path(os.environ.get("TEMP", tempfile.gettempdir()))
             for name, value in (("c5-soma-before.ass", data), ("c5-soma-merge-before.json", raw),
                                 ("c5-soma-merged-before.ass", merged)):

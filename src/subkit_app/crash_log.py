@@ -2,9 +2,15 @@
 
 ``duosub.log`` gets one line per session start and clean end, every uncaught Python error (GUI and worker
 threads), Qt critical messages and, once a minute, the process's memory, handle and GUI-object counts with the
-longest GUI stall, so a slow decline before a hang is visible afterwards.  ``fault.log`` gets the stacks of
-every thread on a native crash, or when the GUI thread stops responding for ``STALL_DUMP_S`` seconds.  A session
-whose end line is missing was cut off (crash, hang, power loss); the next start says so in the log.
+longest GUI stall, so a slow decline before a hang is visible afterwards.  ``fault.log`` gets the stack of the
+crashing thread on a native crash, and the stacks of every thread when the GUI thread stops responding for
+``STALL_DUMP_S`` seconds.  A session whose end line is missing was cut off (crash, hang, power loss); the next
+start says so in the log.
+
+Stall stacks come from a watchdog thread that holds the GIL (``sys._current_frames``), never from
+``faulthandler.dump_traceback_later``: that one walks every thread's frames without the GIL while the threads keep
+running, and a frame popped mid-walk crashes the whole process (access violation in ``dump_frame``, seen twice on
+2026-11-05 after long stalls).  For the same reason the fatal-error handler dumps only the crashing thread.
 """
 
 from __future__ import annotations
@@ -29,6 +35,7 @@ ROTATE_BYTES = 2 * 2**20          # at start-up a larger log moves to <name>.1 (
 HEARTBEAT_MS = 1000
 HEALTH_MS = 60_000
 STALL_DUMP_S = 30                 # GUI thread blocked this long → all thread stacks go to fault.log
+WATCH_S = 1.0                     # how often the watchdog thread looks at the last heartbeat
 STALL_NOTE_S = 5.0                # stalls at least this long get their own line in duosub.log
 END_MARK = "session end"
 
@@ -99,7 +106,7 @@ def process_health() -> dict[str, int]:
 
 class CrashLog(QObject):
     def __init__(self, parent: QObject, folder: Optional[Path] = None, *, version: str = "",
-                 clock: Callable[[], float] = time.monotonic) -> None:
+                 clock: Callable[[], float] = time.monotonic, watch_s: Optional[float] = WATCH_S) -> None:
         super().__init__(parent)
         self.folder = Path(folder) if folder is not None else log_dir()
         self.clock = clock
@@ -110,6 +117,12 @@ class CrashLog(QObject):
         self._previous_qt_handler = None
         self._last_beat: Optional[float] = None       # building the main window before the first beat is no stall
         self._max_stall = 0.0
+        self._watch_from: Optional[float] = None     # the watchdog measures stalls from here (last beat or start)
+        self._dumped_from: Optional[float] = None    # stall whose stacks are already in fault.log
+        self._gui_ident = threading.get_ident()
+        self._stop_watch = threading.Event()
+        self._watch: Optional[threading.Thread] = None
+        self._watch_s = watch_s                      # None: no watchdog thread (tests call check_stall)
         self._open(version)
         self.heartbeat_timer = QTimer(self)
         self.heartbeat_timer.timeout.connect(self.heartbeat)
@@ -143,10 +156,13 @@ class CrashLog(QObject):
                    f"Qt {qVersion()} {platform.platform()}")
         self._fault.write(f"\n--- {_stamp()} session start pid {os.getpid()}\n")
         self._fault.flush()
-        faulthandler.enable(self._fault, all_threads=True)
-        faulthandler.dump_traceback_later(STALL_DUMP_S, exit=False, file=self._fault)
+        faulthandler.enable(self._fault, all_threads=False)     # other threads' frames are not safe to walk
         threading.excepthook = self._thread_exception
         self._previous_qt_handler = qInstallMessageHandler(self._qt_message)
+        self._watch_from = self.clock()
+        if self._watch_s is not None:
+            self._watch = threading.Thread(target=self._watch_loop, name="duosub-stall-watch", daemon=True)
+            self._watch.start()
 
     def write(self, text: str) -> None:
         with self._lock:
@@ -173,17 +189,50 @@ class CrashLog(QObject):
             self._previous_qt_handler(kind, context, message)
 
     def heartbeat(self) -> None:
-        """Runs on the GUI thread: a late beat measures how long the event loop was blocked, and re-arms the
-        faulthandler watchdog that dumps every stack if the next beat is ``STALL_DUMP_S`` seconds late."""
+        """Runs on the GUI thread: a late beat measures how long the event loop was blocked; the watchdog thread
+        dumps every stack if the next beat is ``STALL_DUMP_S`` seconds late."""
         now = self.clock()
         stall = 0.0 if self._last_beat is None else max(0.0, now - self._last_beat - HEARTBEAT_MS / 1000)
-        self._last_beat = now
+        with self._lock:
+            dumped = self._dumped_from is not None and self._dumped_from == self._watch_from
+            self._last_beat = self._watch_from = now
         self._max_stall = max(self._max_stall, stall)
         if stall >= STALL_NOTE_S:
-            dumped = "; stacks in fault.log" if stall >= STALL_DUMP_S else ""
-            self.write(f"GUI thread did not respond for {stall:.1f} s{dumped}")
-        if self._fault is not None:
-            faulthandler.dump_traceback_later(STALL_DUMP_S, exit=False, file=self._fault)
+            self.write(f"GUI thread did not respond for {stall:.1f} s" + ("; stacks in fault.log" if dumped else ""))
+
+    def _watch_loop(self) -> None:
+        while not self._stop_watch.wait(self._watch_s):
+            self.check_stall()
+
+    def check_stall(self) -> bool:
+        """Watchdog step (any thread): once per stall of ``STALL_DUMP_S`` seconds, write every thread's stack.
+        Holding the GIL keeps the frames still while they are read; if the GUI thread keeps the GIL inside a C
+        call, this simply waits and the stall is still noted by the next heartbeat."""
+        with self._lock:
+            since = self._watch_from
+            if self._fault is None or since is None or since == self._dumped_from:
+                return False
+            stalled = self.clock() - since
+            if stalled < STALL_DUMP_S:
+                return False
+            self._dumped_from = since
+        names = {t.ident: t.name for t in threading.enumerate()}
+        parts = [f"\n--- {_stamp()} GUI thread has not responded for {stalled:.0f} s; stacks (most recent call last):\n"]
+        for ident, frame in sys._current_frames().items():
+            if ident == threading.get_ident():
+                continue
+            role = " (GUI)" if ident == self._gui_ident else ""
+            parts.append(f"Thread {names.get(ident, '?')} 0x{ident:x}{role}:\n")
+            parts.extend(traceback.format_stack(frame))
+        with self._lock:
+            if self._fault is None:
+                return False
+            try:
+                self._fault.write("".join(parts))
+                self._fault.flush()
+            except (OSError, ValueError):
+                return False
+        return True
 
     def health(self) -> None:
         values = process_health()
@@ -198,7 +247,9 @@ class CrashLog(QObject):
             return
         self.heartbeat_timer.stop()
         self.health_timer.stop()
-        faulthandler.cancel_dump_traceback_later()
+        self._stop_watch.set()
+        if self._watch is not None and self._watch is not threading.current_thread():
+            self._watch.join(2 * self._watch_s + 1)
         faulthandler.disable()
         if self._previous_fault and sys.stderr is not None:
             faulthandler.enable(sys.stderr)

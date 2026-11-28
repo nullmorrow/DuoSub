@@ -260,12 +260,18 @@ class History:
         self.listeners: list[Callable[[Transaction, str], None]] = []
 
     def run(self, label: str, fn: Callable[[Transaction], Any]) -> Any:
+        active = getattr(self, "_active", None)
+        if active is not None:
+            return fn(active)
         tx = Transaction(self.doc, label)
+        self._active = tx
         try:
             result = fn(tx)
         except Exception:
             tx.undo()           # leave the document exactly as before
             raise
+        finally:
+            self._active = None
         tx.capture_post()
         self.doc.revision += 1
         self.done.append(tx)

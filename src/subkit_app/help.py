@@ -11,7 +11,7 @@ from PySide6.QtCore import QEvent, QObject, QUrl
 from PySide6.QtGui import QCursor, QDesktopServices
 from PySide6.QtWidgets import QApplication, QDialogButtonBox, QHBoxLayout, QInputDialog, QMessageBox, QProgressDialog, QPushButton, QWidget
 
-HELP_ANCHORS = frozenset({"transform", "watch", "karaoke", "karaoke-auto", "dialogue-align", "karaoke-fx", "readings", "template", "add-episode",
+HELP_ANCHORS = frozenset({"tablet", "transform", "watch", "karaoke", "karaoke-auto", "dialogue-align", "karaoke-fx", "readings", "template", "add-episode",
                           "passages", "oped-import", "lyrics-block", "export", "fonts", "timing", "format", "position", "review",
                           "gloss", "display-rules", "batch", "project", "project-readings", "keys", "changes", "autotime", "pinyin", "people", "review-answers", "hide-mark", "ai-transcribe", "save", "export-season", "video-links", "source-copies", "unify-times", "playback", "display-replacements", "review-packet"})
 

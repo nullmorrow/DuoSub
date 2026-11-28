@@ -368,6 +368,38 @@ class RubyCenteringEntryPoints(unittest.TestCase):
 
         self.assertAlmostEqual(center(0), center(1), delta=2)
 
+    def test_readings_with_off_centre_kana_put_their_ink_over_the_kanji(self):
+        # く and り sit off-centre in their frames: centring the advance box (\an2) left すく 2 px left of 救 and
+        # くび 1.5 px right of 首 (斬赤紅之瞳 EP02); the reading's ink centre must match the kanji's.
+        cases = (("救う", 0, 1, "すく"), ("首だ", 0, 1, "くび"), ("顧みる", 0, 1, "かえり"), ("癖が", 0, 1, "くせ"))
+        ass, report = self.build(document(cases))
+        rows = [(event, owner) for event, owner in zip(ass.events, report.owners)]
+        frames = []
+        for i, (text, start, end, _reading) in enumerate(cases):
+            base = next(e.copy() for e, o in rows if o["kind"] == "base" and o["member"] == f"m{i}")
+            ruby = next(e.copy() for e, o in rows if o["kind"] == "ruby" and o["member"] == f"m{i}")
+            base.text = r"{\alpha&HFF&}" + text[:start] + r"{\alpha&H00&}" + text[start:end] + r"{\alpha&HFF&}" + text[end:]
+            for j, event in enumerate((base, ruby)):
+                event.start, event.end = (2 * i + j) * 100, (2 * i + j + 1) * 100
+                frames.append(event)
+        ass.events = frames
+        ass.save(self.path / "kana.ass")
+        rendered = run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                        f"color=c=black:s=1920x1080:r=1:d={len(frames)}", "-vf", "ass=kana.ass,format=rgb24",
+                        "-frames:v", str(len(frames)), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                       cwd=self.path, capture_output=True, timeout=60)
+        self.assertEqual(rendered.returncode, 0, rendered.stderr.decode("utf-8", "replace"))
+        images = np.frombuffer(rendered.stdout, np.uint8).reshape(len(frames), 1080, 1920, 3).max(axis=3)
+
+        def center(image):
+            _ys, xs = np.where(image >= 128)
+            self.assertGreater(xs.size, 0)
+            return (int(xs.min()) + int(xs.max()) + 1) / 2
+
+        for i, case in enumerate(cases):
+            with self.subTest(case=case):
+                self.assertAlmostEqual(center(images[2 * i + 1]), center(images[2 * i]), delta=0.75)
+
 
 if __name__ == "__main__":
     unittest.main()

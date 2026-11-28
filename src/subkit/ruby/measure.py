@@ -24,7 +24,7 @@ import time
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import Callable, Optional, Sequence
 
 import numpy as np
 
@@ -118,12 +118,31 @@ def h_align(an: int) -> int:
     return {1: 0, 4: 0, 7: 0, 2: 1, 5: 1, 8: 1, 3: 2, 6: 2, 9: 2}.get(an, 1)
 
 
-def layout_tokens(text: str) -> list[tuple[str, str]]:
-    """("tags", "{…}") / ("char", ch) / ("break", raw) with only layout-relevant tags kept."""
+def style_reset(doc: AssDocument, style: str) -> Callable[[str], str]:
+    """``\\r`` / ``\\rName`` written out as the layout tags of the style it restores.
+
+    Probes cannot keep ``\\r`` itself: it would also undo their own white ink, hidden characters and zero
+    border.  Dropping it instead would measure the text after it with the font state from before it."""
+    base = doc.style(style) or Style.new(style)
+    fields = (("fn", "Fontname"), ("fs", "Fontsize"), ("fscx", "ScaleX"), ("fscy", "ScaleY"),
+              ("fsp", "Spacing"), ("b", "Bold"), ("i", "Italic"), ("fe", "Encoding"))
+
+    def reset(name: str) -> str:
+        st = (doc.style(name) if name else None) or base
+        return "".join("\\" + tag + st.get(field) for tag, field in fields)
+    return reset
+
+
+def layout_tokens(text: str, reset: Optional[Callable[[str], str]] = None) -> list[tuple[str, str]]:
+    """("tags", "{…}") / ("char", ch) / ("break", raw) with only layout-relevant tags kept.
+
+    Pass ``reset`` (see ``style_reset``) so that ``\\r`` keeps its effect on the font; without it ``\\r`` is
+    dropped."""
     out: list[tuple[str, str]] = []
     for tok in tokenize(text):
         if tok.kind == "tags":
-            kept = "".join(t.raw for t in tok.tags if t.name in _LAYOUT_TAGS)
+            kept = "".join(reset(t.arg) if t.name == "r" and reset is not None else t.raw
+                           for t in tok.tags if t.name in _LAYOUT_TAGS or t.name == "r" and reset is not None)
             if kept:   # as an override block: bare "\fs45" would be drawn as (invisible) text and shift the line
                 out.append(("tags", "{" + kept + "}"))
         elif tok.kind == "text":
@@ -236,7 +255,7 @@ class Measurer:
         plans = []  # per request: list of (phase_chars, key)
         todo: dict[str, tuple[str, str, int, float]] = {}
         for rq in reqs:
-            toks = layout_tokens(rq.text)
+            toks = layout_tokens(rq.text, style_reset(self.doc, rq.style))
             chars = [v for k, v in toks if k == "char"]
             phases = []
             for phase in range(3):
@@ -301,15 +320,7 @@ class Measurer:
         """A single-line span with its inherited font state, without paint tags."""
         if start < 0 or end <= start:
             return None
-        base = self.doc.style(style) or Style.new(style)
-
-        def reset(name):
-            st = self.doc.style(name) or base
-            fields = (("fn", "Fontname"), ("fs", "Fontsize"), ("fscx", "ScaleX"),
-                      ("fscy", "ScaleY"), ("fsp", "Spacing"), ("b", "Bold"),
-                      ("i", "Italic"), ("fe", "Encoding"))
-            return "{" + "".join("\\" + tag + st.get(field) for tag, field in fields) + "}"
-
+        reset = style_reset(self.doc, style)
         parts, index, included = [], 0, False
         for tok in tokenize(text):
             if tok.kind == "tags":
@@ -317,7 +328,7 @@ class Measurer:
                     if tag.name == "r":
                         # Expanding resets keeps named style metrics in the key,
                         # without resetting the probe's white ink or alignment.
-                        parts.append(reset(tag.arg))
+                        parts.append("{" + reset(tag.arg) + "}")
                     elif tag.name in _LAYOUT_TAGS:
                         parts.append("{" + tag.raw + "}")
                 continue
