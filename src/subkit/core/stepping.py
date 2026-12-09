@@ -3,12 +3,26 @@
 from __future__ import annotations
 
 import math
-from typing import Iterable
+from typing import Iterable, Optional
 
 from subkit.ass import Event
 from subkit.ass.tags import parse_block
-from subkit.ass.text import tokenize
-from subkit.model.document import Member
+from subkit.ass.text import VisibleText, tokenize
+from subkit.model.document import Group, Member
+
+
+def shown_groups(groups: Iterable[Group], members: dict[str, Member], *,
+                 events: Optional[Iterable[Event]] = None, owners: Iterable[dict] = ()) -> list[Group]:
+    """The groups that put text on screen, in order: 逐段播放 must not pause on a bare picture for a hidden group or
+    one whose lines are empty or pure drawings.  With the preview's events and owners, a group counts when one of
+    its rendered events has visible text; without a preview, when it is not hidden and a line has visible text."""
+    groups = [g for g in groups if "hidden" not in g.flags]
+    if events is not None:
+        shown = {owner.get("group") for event, owner in zip(events, owners)
+                 if event.is_dialogue and VisibleText(event.text).text.strip()}
+        return [g for g in groups if g.id in shown]
+    return [g for g in groups
+            if any(VisibleText(members[mid].text).text.strip() for mid in g.members if mid in members)]
 
 
 def _fade_in(text: str, duration: float) -> float:

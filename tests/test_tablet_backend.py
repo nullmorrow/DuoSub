@@ -403,7 +403,8 @@ class TabletBackendTests(unittest.TestCase):
         self.window._font_library_index = Mock(return_value=Mock(path=library))
 
     def wait_fonts(self):
-        deadline = time.monotonic() + 5
+        # The font thread reads every installed font; with ~2,500 registered fonts that alone takes ~3.5 s.
+        deadline = time.monotonic() + 20
         while (self.backend._font_thread is not None or self.backend._preparations or self.backend._candidate is not None) and time.monotonic() < deadline:
             self.app.processEvents()
             time.sleep(.005)

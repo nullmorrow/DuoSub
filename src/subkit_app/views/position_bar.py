@@ -4,9 +4,18 @@ from __future__ import annotations
 
 from PySide6.QtCore import QEvent, QSize, QTimer, Signal
 from PySide6.QtWidgets import (QButtonGroup, QComboBox, QDoubleSpinBox, QGridLayout, QHBoxLayout,
-                               QLabel, QSizePolicy, QToolButton, QWidget)
+                               QLabel, QMenu, QSizePolicy, QToolButton, QWidget)
 
 GRID_TIP = "对齐点：单行字不动，只换 X/Y 指的那个点和旋转中心；多行字幕按新的对齐方式重新排列各行"
+# Preset buttons (action, label, tooltip): this bar and the F10 / F11 waveform toolbar's 「位置」 section.
+PRESETS = (
+    ("restore", "恢复原位置", "去掉手动位置，回到原字幕自带的位置（没有就用样式位置）"),
+    ("left", "左侧", "左对齐贴左边距，每行高度不变（两人同时说话时用）"),
+    ("right", "右侧", "右对齐贴右边距，每行高度不变"),
+    ("top", "顶部", "换成模板的顶部样式（CN.Top / JP.Top）"),
+    ("bottom", "底部", "回到普通的底部样式"),
+    ("alt", "底部第二人", "换成模板的第二人样式（CN.Alt / JP.Alt）：底部居中，在普通底部字幕上方（两人同时说话时用）"),
+)
 
 
 class PositionBar(QWidget):
@@ -66,19 +75,23 @@ class PositionBar(QWidget):
         self.scope_box.currentIndexChanged.connect(self._remember_scope)
         lay.addWidget(self.scope_box)
         self.presets: dict[str, QToolButton] = {}
-        for action, label, tip in (
-            ("restore", "恢复原位置", "去掉手动位置，回到原字幕自带的位置（没有就用样式位置）"),
-            ("left", "左侧", "左对齐贴左边距，每行高度不变（两人同时说话时用）"),
-            ("right", "右侧", "右对齐贴右边距，每行高度不变"),
-            ("top", "顶部", "换成模板的顶部样式（CN.Top / JP.Top）"),
-            ("bottom", "底部", "回到普通的底部样式"),
-            ("alt", "底部第二人", "换成模板的第二人样式（CN.Alt / JP.Alt）：底部居中，在普通底部字幕上方（两人同时说话时用）"),
-        ):
+        for action, label, tip in PRESETS:
             b = QToolButton(text=label)
             b.setToolTip(tip)
             b.clicked.connect(lambda _=False, a=action: self.actionRequested.emit(a))
             self.presets[action] = b
             lay.addWidget(b)
+        # Only for a group with a scrolling line: renderers move it themselves, so the controls above do nothing.
+        self.scroll = QToolButton(text="滚动特效")
+        self.scroll.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.scroll.setStyleSheet("color:#b35900;")
+        menu = QMenu(self.scroll)
+        for action, label in (("scroll_off", "去掉滚动特效"), ("effect", "特效栏…"),
+                              ("effect_restore", "恢复原字幕的特效栏")):
+            menu.addAction(label, lambda a=action: self.actionRequested.emit(a))
+        self.scroll.setMenu(menu)
+        self.scroll.hide()
+        lay.addWidget(self.scroll)
         self.setEnabled(False)
 
     def set_settings(self, settings) -> None:
@@ -108,9 +121,18 @@ class PositionBar(QWidget):
         if self.settings is not None:
             self.settings.setValue("position/scope", self.scope())
 
+    def show_scroll(self, effect: str | None, lines: int = 1) -> None:
+        """Show 「滚动特效 ▾」 when a line of the group scrolls (``effect``: its Effect field as exported)."""
+        self.scroll.setVisible(bool(effect))
+        if effect:
+            which = "这一组有一行" if lines == 1 else f"这一组有 {lines} 行"
+            self.scroll.setToolTip(f"{which}在滚动（特效栏「{effect}」）：滚动的行由特效移动，位置、对齐点和"
+                                   "自动换行都不起作用。要把它放在一个位置，先「去掉滚动特效」（原字幕不变，可撤销）。")
+
     def show_anchor(self, anchor: dict | None) -> None:
         self.setEnabled(anchor is not None)
         if anchor is None:
+            self.show_scroll(None)
             return
         self._shown = (float(anchor["x"]), float(anchor["y"]))
         for box, value in zip((self.x, self.y), self._shown):

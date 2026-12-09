@@ -19,8 +19,9 @@ from subkit.core.ops import Editor
 from subkit.core.review import (available_packet_paths, build_packet, packet_paths,
                                 write_packet, write_packet_files)
 from subkit.core.review_import import Answer, apply, match
+from subkit.core.terms import TERMS_PATH, Term, save_terms
 from subkit.core.workspace import Episode, Project
-from subkit.model.document import Document, Group
+from subkit.model.document import Document, Group, Member, Run
 from subkit.proc import CancelledError
 from subkit_app.views.season_export import SeasonExportDialog, SeasonReportDialog
 
@@ -165,6 +166,45 @@ class SeasonReviewUI(unittest.TestCase):
         self.assertIn("还没保存", (self.out / "S01E001.review-fixed.md").read_text(encoding="utf-8"))
         self.assertIn("已经保存", (self.out / "S01E002.review-fixed.md").read_text(encoding="utf-8"))
         self.assertEqual((current.dir / "document.json").read_bytes(), saved)
+
+    def test_single_and_season_exports_use_live_and_saved_documents(self):
+        self.populate("約阿尼納")
+        for eid in ("S01E001", "S01E002"):
+            ep = self.project.episode(eid)
+            line = Member("ja", "g_1", "ja", "original", "dialogue", 0, 3000, style="JP",
+                          runs=[Run("ジャニナ", ins="typed-ja", b=4)])
+            ep.document.groups[0].members.append(line.id)
+            ep.document.members[line.id] = line
+            ep.save()
+        current = self.project.episode("S01E001")
+        current.document.members["m_1"].runs = [Run("雅尼納", ins="typed-zh", b=3)]
+        self.session.episode = current
+        self.window.session = self.session
+        saved = (current.dir / "document.json").read_bytes()
+        save_terms(self.project.root / TERMS_PATH, [Term(("ジャニナ",), ("约阿尼纳",))])
+
+        with patch.object(QMessageBox, "information"), patch.object(QMessageBox, "warning") as warn:
+            self.window.export_review()
+        warn.assert_not_called()
+        packet, = (current.dir / "review").glob("*.jsonl")
+        self.assertIn("现在没有这个写法", json.loads(packet.read_text(encoding="utf-8"))["notes"][0])
+
+        self.export()
+        current_md = (self.out / "S01E001.review-fixed.md").read_text(encoding="utf-8")
+        saved_md = (self.out / "S01E002.review-fixed.md").read_text(encoding="utf-8")
+        self.assertIn("## 待确认问题", current_md)
+        self.assertNotIn("## 待确认问题", saved_md)
+        self.assertEqual((current.dir / "document.json").read_bytes(), saved)
+
+    def test_invalid_terms_report_review_failure_but_keep_ass(self):
+        self.populate()
+        path = self.project.root / TERMS_PATH
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("{}", encoding="utf-8")
+        self.export()
+        self.assertEqual(len(list(self.out.glob("*.ass"))), 2)
+        self.assertFalse(list(self.out.glob("*.review-fixed.*")))
+        self.assertIn("术语表 format 必须为 duosub-terms（ASS 已导出）", self.report())
 
     def test_packet_failure_does_not_discard_successful_ass(self):
         self.populate()

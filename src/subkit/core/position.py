@@ -183,9 +183,10 @@ def preset_side(targets: Sequence[PositionTarget], side: str, playres: tuple[int
         margin_index, field = (0, "MarginL") if side == "left" else (1, "MarginR")
         margin = t.margins[margin_index] or t.style.num(field)
         x = margin if side == "left" else playres[0] - margin
+        an = row * 3 + (1 if side == "left" else 3)
+        dx = x - float(t.anchor["x"])
         # Only horizontal alignment changes, so the vertical anchor is identical.
-        changes[t.member] = _position(t, row * 3 + (1 if side == "left" else 3),
-                                      x - float(t.anchor["x"]), 0, move_org=True)
+        changes[t.member] = {} if an == t.anchor["an"] and dx == 0 else _position(t, an, dx, 0, move_org=True)
     return changes
 
 

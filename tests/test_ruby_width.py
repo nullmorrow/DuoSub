@@ -69,7 +69,8 @@ class WidthLayout(unittest.TestCase):
 
     def test_disabled_legacy_bytes(self):
         j = job_layout(None)
-        self.assertEqual(j.out[0].text.encode("utf-8"), b"{\\an2\\pos(960.0,1018.0)}"+"いもうと".encode("utf-8"))
+        # 0.34.5: 6 px higher (the base's 2 px and the reading's 4 px outline now count in the gap)
+        self.assertEqual(j.out[0].text.encode("utf-8"), b"{\\an2\\pos(960.0,1012.0)}"+"いもうと".encode("utf-8"))
         self.assertEqual(j.placements[0][2], 100)
 
 

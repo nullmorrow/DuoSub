@@ -5,7 +5,7 @@ from pathlib import Path
 import shutil
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from types import SimpleNamespace
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
@@ -206,11 +206,13 @@ class FxPanelTests(karaoke_fixture.KaraokeUI):
         ep.build_export = lambda **_: (None, ExportReport(warnings=warnings))
         ep.write_export = lambda *_: self.path / "fx-export.ass"
         self.project.languages["original"] = "ja"
+        self.project.save = Mock()
         with patch.object(ExportDialog, "exec", return_value=ExportDialog.DialogCode.Accepted), \
                 patch.object(mw, "check_fonts", return_value=SimpleNamespace(ran=False)), \
                 patch.object(mw, "report_lines", return_value=[]), \
                 patch.object(self.window, "_help_message", return_value=QMessageBox.StandardButton.Yes) as message:
             self.window.export()
+        self.project.save.assert_called_once_with()
         text = message.call_args.args[-1]
         for line in warnings[-2:]:
             self.assertIn(line, text)

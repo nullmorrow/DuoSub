@@ -13,7 +13,7 @@ Frames are drawn with mpv's ``osd-overlay`` — the same renderer as the subtitl
 
 from __future__ import annotations
 
-from subkit.core.editor_text import editing_text
+from subkit.core.editor_text import editing_text, editor_position, ordinary_offset
 
 import bisect
 from copy import deepcopy
@@ -22,8 +22,8 @@ import threading
 import time
 from typing import Any, Optional
 
-from PySide6.QtCore import QObject, QPoint, QPointF, QRect, QRunnable, Qt, QTimer, Signal
-from PySide6.QtGui import QFont, QFontMetricsF, QKeyEvent
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QRunnable, Qt, QTimer, Signal
+from PySide6.QtGui import QFont, QFontMetricsF, QKeyEvent, QTextCursor
 from PySide6.QtWidgets import QApplication, QFrame, QLabel, QLineEdit, QVBoxLayout, QPushButton
 
 from subkit.languages import JAPANESE_ONLY, lane_label
@@ -1681,6 +1681,8 @@ class InlineTextEditor(QFrame):
         self.mids = mids
         self.mid = current
         self._cancel = False
+        self._composing = False
+        self._split_hint = ""
         self._orig = ""
         self.setStyleSheet("InlineTextEditor { background: #1B1F24; border: 2px solid #3ea6ff; border-radius: 4px; }"
                            "QLineEdit, QPlainTextEdit, QComboBox, QDoubleSpinBox { background: #0d1117; color: white; border: 1px solid #30363d; padding: 2px 4px; }"
@@ -1707,8 +1709,7 @@ class InlineTextEditor(QFrame):
         self.edit.setFont(f)
         self.edit.setFixedHeight(int(QFontMetricsF(f).height()) + 16)
         self.edit.installEventFilter(self)
-        self.hint = hint = QLabel("Enter 生效 · Esc 取消 · Tab 下一行 · Ctrl+Enter 生效并确认 · F2 读音 · Ctrl+G 重新生成振假名（Ctrl+Shift+G 含已确认）"
-                      " · Ctrl+B 粗体 · Ctrl+I 斜体 · Ctrl+Shift+> / < 字号")
+        self.hint = hint = QLabel()
         hint.setStyleSheet("color: #6e7681; font-size: 11px;")
         from .views.format_bar import FormatBar
 
@@ -1743,11 +1744,34 @@ class InlineTextEditor(QFrame):
         japanese = m.lang.lower().split("-")[0] == "ja"
         self.hint.setText("Enter 生效 · Esc 取消 · Tab 下一行 · Ctrl+Enter 生效并确认 · "
                           + ("F2 读音 · Ctrl+G 重新生成振假名（Ctrl+Shift+G 含已确认）" if japanese else JAPANESE_ONLY)
-                          + " · Ctrl+B 粗体 · Ctrl+I 斜体 · Ctrl+Shift+> / < 字号")
+                          + " · Ctrl+B 粗体 · Ctrl+I 斜体 · Ctrl+Shift+> / < 字号" + self._split_hint)
         self.preview_caption.setVisible(japanese)
         self.ruby.setVisible(japanese)
         self.ruby.set_member(self.doc, m if m.lang.lower().split("-")[0] == "ja" else None)
         self._show_fmt()
+
+    def composing(self) -> bool:
+        return self._composing
+
+    def split_cursor(self) -> tuple[str, int]:
+        cursor = self.edit.textCursor()
+        # Qt counts UTF-16 code units; the document split counts Python characters.
+        cursor.clearSelection()
+        cursor.movePosition(QTextCursor.MoveOperation.Start, QTextCursor.MoveMode.KeepAnchor)
+        return self.mid, ordinary_offset(self.edit.toPlainText(), len(cursor.selectedText()))
+
+    def place_cursor(self, ordinary: int) -> None:
+        text = self.edit.toPlainText()
+        position = editor_position(text, ordinary)
+        cursor = self.edit.textCursor()
+        cursor.setPosition(len(text[:position].encode("utf-16-le")) // 2)
+        self.edit.setTextCursor(cursor)
+        self.edit.setFocus()
+
+    def set_split_key(self, text: str) -> None:
+        base = self.hint.text().removesuffix(self._split_hint)
+        self._split_hint = f" · {text} 在光标处拆分" if text else ""
+        self.hint.setText(base + self._split_hint)
 
     def switch_member(self, mid: str) -> None:
         if mid not in self.mids:
@@ -1796,8 +1820,11 @@ class InlineTextEditor(QFrame):
 
     # ------------------------------------------------------------ keys
     def eventFilter(self, obj, e) -> bool:  # noqa: N802
-        if obj is self.edit and e.type() == e.Type.KeyPress:
-            return self._key(e)
+        if obj is self.edit:
+            if e.type() == QEvent.Type.InputMethod:
+                self._composing = bool(e.preeditString())
+            elif e.type() == QEvent.Type.KeyPress:
+                return self._key(e)
         return super().eventFilter(obj, e)
 
     def _key(self, e: QKeyEvent) -> bool:

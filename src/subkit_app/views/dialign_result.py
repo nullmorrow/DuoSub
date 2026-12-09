@@ -30,8 +30,13 @@ class DialogueAlignResultDialog(QDialog):
         dialog_buttons(self, buttons, primary=self.apply_button)
         layout.addWidget(buttons)
 
-    def set_report(self, aligned, fallback, disagree, stale, values, source):
+    def set_report(self, aligned, fallback, disagree, stale, values, source, *, realigned=0):
         self.summary.setText(f"已对齐 {aligned} 句，{fallback} 句没有日文或对不上（用能量判断），{disagree} 句两种识别不一致")
         self.offset.setText(f"提前 {values[0]} ms，延后 {values[1]} ms（{source}）")
-        self.stale.setText(f"{stale} 句文字改过，需要重新分析" if stale else "")
+        notes = []
+        if realigned:
+            notes.append(f"其中 {realigned} 句文字改过，已按新文字重新对齐")
+        if stale:
+            notes.append(f"{stale} 句文字改过，需要重新分析")
+        self.stale.setText("\n".join(notes))
         self.apply_button.setEnabled(bool(aligned))

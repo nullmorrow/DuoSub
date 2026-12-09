@@ -9,6 +9,8 @@ from pathlib import Path
 from PySide6.QtCore import QCoreApplication, QObject, QTimer
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
+from subkit.core import instance
+
 
 def server_name():
     return "DuoSub-" + getpass.getuser()
@@ -40,6 +42,8 @@ class SingleInstance(QObject):
         self.server = QLocalServer(self)
         self.server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
         self.server.newConnection.connect(self._accept)
+        self.marker_server = QLocalServer(self)
+        self.marker_server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
         self.handler = None
         self.pending = []
         self.clients = set()
@@ -76,6 +80,10 @@ class SingleInstance(QObject):
             if self.forward(arguments):  # another launch may have won the race
                 return False
             raise RuntimeError(self.server.errorString())
+        marker = instance.marker_name()
+        QLocalServer.removeServer(marker)
+        # Scripts treat a missing marker as a running older version.
+        self.marker_server.listen(marker)
         return True
 
     def set_handler(self, handler):
@@ -126,6 +134,7 @@ class SingleInstance(QObject):
     def close(self):
         for socket in list(self.clients):
             socket.abort()
+        self.marker_server.close()
         self.server.close()
 
 

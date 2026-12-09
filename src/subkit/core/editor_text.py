@@ -24,6 +24,16 @@ def ordinary_offset(text, position):
     return position - sum(max(0, min(position, b) - a) for a, b in _private_ranges(text))
 
 
+def editor_position(text: str, ordinary: int) -> int:
+    """Find the first editor position at an ordinary offset, clamped to the text."""
+    position = max(0, ordinary)
+    for a, b in _private_ranges(text):
+        if position <= a:
+            return position
+        position += b - a
+    return min(position, len(text))
+
+
 def _private_ranges(text):
     tokens = tokenize(text)
     gloss = [(m.start(), m.end()) for m in GLOSS_MARK.finditer(text)

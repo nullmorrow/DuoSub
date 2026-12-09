@@ -400,7 +400,8 @@ class PeopleUI(unittest.TestCase):
             self.window.export()
         self.assertEqual(selected, ["short", "family"])
         self.assertEqual(build_options[-1]["name_format"], "family")
-        self.assertEqual(self.settings.value("export/name_format"), "family")
+        self.assertFalse(self.settings.contains("export/name_format"))
+        self.assertEqual(Project.open(self.project.root).data["settings"]["release"]["name_format"], "family")
 
     def test_picker_all_lines_alias_search_recent_whole_group_and_undo(self):
         first = self.book.add_character({"ja": NameForm(family="幸平", given="創真", short="given"),

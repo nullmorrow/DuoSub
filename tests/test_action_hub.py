@@ -125,7 +125,7 @@ class WindowHubTests(unittest.TestCase):
         }
         for name, action_id in aliases.items():
             self.assertIs(getattr(w, name), w.action_hub.action(action_id), name)
-        for key in ("left", "right", "top", "bottom", "alt", "restore"):
+        for key in ("left", "right", "top", "bottom", "alt", "restore", "scroll_off", "effect", "effect_restore"):
             self.assertIs(w.position_actions[key], w.action_hub.action("position." + key))
         self.assertIs(w.batch_actions["5.1"], w.action_hub.action("episode.batch"))
         self.assertIs(w.batch_actions["5.2"], w.action_hub.action("episode.batch_bilingual"))
@@ -221,9 +221,12 @@ class WindowHubTests(unittest.TestCase):
     def test_each_registered_menu_command_calls_legacy_handler(self):
         # Expected destinations are independent of the construction helper.
         direct = {
-            "file.new": "new_project", "file.open": "open_project_dialog", "file.save": "save",
+            "file.new": "new_project", "file.open": "open_project_dialog",
+            "file.close_project": "close_project", "file.save": "save",
             "file.export": "export", "file.export_season": "export_season",
             "file.export_review_list": "_export_review_list", "file.quit": "close",
+            "file.render_check": "_check_rendering", "file.restore_backup": "_restore_backup",
+            "file.import_changeset": "_import_changeset", "project.terms": "_open_terms",
             "project.template": "change_template", "project.pinyin_settings": "_pinyin_settings",
             "project.ruby_settings": "_ruby_settings", "project.words": "_project_readings",
             "tools.tablet": "_tablet_dialog", "tools.passage_library": "_passage_library", "tools.clear_cache": "_clear_layout_cache",
@@ -258,7 +261,7 @@ class WindowHubTests(unittest.TestCase):
             routed["group." + key] = ("_on_action", (key,))
         for key in ("song", "dialogue", "sign"):
             routed["group.to_" + key] = ("_convert_groups", (["selected"], key))
-        for key in ("left", "right", "top", "bottom", "alt", "restore"):
+        for key in ("left", "right", "top", "bottom", "alt", "restore", "scroll_off", "effect", "effect_restore"):
             routed["position." + key] = ("_position_action", (key, ["selected"]))
         for key in "sqwde":
             routed["play." + key] = ("_play_key", (key.upper(),))
@@ -270,7 +273,7 @@ class WindowHubTests(unittest.TestCase):
             routed["k." + key] = ("_k_action", (signal,))
         for scope in ("line", "selected", "song"):
             routed["k.auto_" + scope] = ("_k_action", ("auto:" + scope,))
-            for kind in ("redistribute", "align_times", "fade"):
+            for kind in ("redistribute", "align_times", "fade", "source_tags_off", "source_tags_on"):
                 routed[f"k.{kind}_{scope}"] = ("_k_action", (f"{kind}:{scope}",))
         toggled = {"tools.private": "_set_private_enabled", "play.step_mode": "_set_step_playback",
                    "watch.speakers": "_speaker_display_changed", "watch.frames": "_frame_display_changed",

@@ -63,7 +63,7 @@ DEFAULTS: dict[str, Any] = {
         "whisper_model": "medium",
     },
     "ruby": {
-        "gap": 2.0,               # px between base ink top and ruby ink bottom
+        "gap": 2.0,               # px between the base's outline and the ruby's outline
         "min_scale": 60,          # never compress ruby below this \fscx
         "overhang": 0.5,          # ruby may overhang neighbouring kana by this many ruby-char widths
         "mono_ruby": True,        # split compound readings per kanji when it fits (熟語ルビ)

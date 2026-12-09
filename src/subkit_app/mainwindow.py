@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from datetime import datetime
 import json
 import re
 import time
@@ -10,22 +11,26 @@ import traceback
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QSettings, QStandardPaths, Qt, QTimer, QThreadPool, Slot, QUrl
+from PySide6.QtCore import QEvent, QEventLoop, QObject, QPoint, QSettings, QStandardPaths, Qt, QTimer, QThreadPool, Slot, QUrl
 from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QKeySequence, QDesktopServices
 from PySide6.QtWidgets import (QApplication, QComboBox, QDockWidget, QFileDialog, QLabel, QMainWindow, QMessageBox,
-                               QPlainTextEdit, QTextEdit, QLineEdit, QInputDialog, QDialog, QProgressBar, QSplitter, QTabWidget, QToolBar, QVBoxLayout, QWidget)
+                               QPlainTextEdit, QTextEdit, QLineEdit, QInputDialog, QDialog, QProgressBar, QSplitter, QTabWidget, QToolBar, QToolButton, QVBoxLayout, QWidget)
 
 from .views.fonts import FontCheckDialog
 from subkit.core.fontcheck import DEFAULT_FONT_LIBRARY, FontLibrary, check_fonts, report_lines
 from subkit.core.convert import K_HINT, dialogue_text, export_stripped_text, plan_conversion, status_text
-from subkit.core.stepping import fully_visible_time
+from subkit.core.stepping import fully_visible_time, shown_groups
 from subkit.core.merge import MergeSettings
+from subkit.core.ops import natural_split_point
 from subkit.audio_match import EpisodeIndex, SearchResult, template_from
+from subkit.core import instance
 from subkit.core import karaoke as kara
 from subkit.core.autotime_doc import Settings as AutoTimeSettings, plan as plan_autotime
 from subkit.core.passages import PassageStore, already_applied, snapshot
 from subkit.core.readings import visible_map
 from subkit.core.position import PositionTarget, preset_side, restore, set_alignment, set_xy
+from subkit.core.render_origin import EFFECT_OWN, source_effect, source_id
+from subkit.ass.resample import is_scroll_effect
 from subkit.core.workspace import Episode, Project
 from subkit.core.punctuation_profiles import (PunctuationProfileStore, apply as apply_punctuation_profile,
                                                matches as punctuation_profile_matches)
@@ -54,6 +59,7 @@ from .views.passages import (CATEGORY_NAMES, PassageLibraryDialog, PassagesDialo
                              duplicate_choice, passage_name)
 from .views.reading_popup import PinyinSettingsDialog, ReadingPopup
 from .views.ruby_settings import RubySettingsDialog
+from .views.season_export import release_pref, save_release_prefs
 from .views.punctuation import PunctuationDialog
 from .views.seek_strip import SeekStrip
 from .views.source_panel import SourcePanel
@@ -109,8 +115,15 @@ class MainWindow(QMainWindow):
         self._kalign_results = None
         self._dialign_runner = self._dialign_context = self._dialign_dialog = None
         self._dialign_results = None
+        self._dialign_auto_pending = None
+        self._dialign_models_missing = False
         self._episode_job = None
         self._export_job = None
+        self._render_check_job = None
+        self._render_check_results = None
+        self._changeset_review = None
+        self._terms_dialog = None
+        self._render_check_close_pending = False
         self._export_progress = None
         self._export_close_pending = False
         self._episode_progress = None
@@ -119,6 +132,9 @@ class MainWindow(QMainWindow):
         self._closing = False
         self._episode_actions = []
         self.project: Optional[Project] = None
+        self._project_lock: instance.ProjectLock | None = None
+        self._project_wait_seconds = 10
+        self._opening_project = False
         self.session: Optional[EpisodeSession] = None
         self._karaoke_fx_panel = None
         self._karaoke_fx_root = None
@@ -154,12 +170,14 @@ class MainWindow(QMainWindow):
                         for kind in ("song", "dialogue")}
         self._speeds = {kind: value if value in (1.0, 0.75, 0.5) else 1.0 for kind, value in self._speeds.items()}
         self._inline = None
+        self._pending_split_cursor: Optional[tuple[str, int]] = None
         self._position_dirty = False
         self._position_cache = None
 
         # ---- widgets
         self.player = MpvWidget()
         self.wave = WaveformView()
+        self.wave.fps_provider = self._video_fps
         self.wave_panel = WaveformPanel(self.wave)
         self.wave_panel.set_settings(self.settings)
         self.editor = GroupEditor()
@@ -243,6 +261,27 @@ class MainWindow(QMainWindow):
         self.progress.setRange(0, 0)
         self.progress.hide()
         sb = self.statusBar()
+        self.lbl_dialign = QLabel("")
+        self.lbl_dialign.help_anchor = "dialogue-align"
+        self.btn_dialign_cancel = QToolButton()
+        self.btn_dialign_cancel.setText("取消")
+        self.btn_dialign_cancel.setToolTip("停止后台分析；下次打开这一集时继续")
+        self.btn_dialign_cancel.help_anchor = "dialogue-align"
+        self.btn_dialign_cancel.clicked.connect(self._cancel_dialogue_align)
+        sb.addPermanentWidget(self.lbl_dialign)
+        sb.addPermanentWidget(self.btn_dialign_cancel)
+        self.lbl_dialign.hide()
+        self.btn_dialign_cancel.hide()
+        self.lbl_render_check = QLabel()
+        self.lbl_render_check.help_anchor = "render-check"
+        self.btn_render_check_cancel = QToolButton()
+        self.btn_render_check_cancel.setText("取消")
+        self.btn_render_check_cancel.help_anchor = "render-check"
+        self.btn_render_check_cancel.clicked.connect(self._cancel_render_check)
+        sb.addPermanentWidget(self.lbl_render_check)
+        sb.addPermanentWidget(self.btn_render_check_cancel)
+        self.lbl_render_check.hide()
+        self.btn_render_check_cancel.hide()
         sb.addPermanentWidget(self.lbl_counts)
         sb.addPermanentWidget(self.lbl_task)
         sb.addPermanentWidget(self.lbl_speed)
@@ -327,7 +366,9 @@ class MainWindow(QMainWindow):
         self.wave_panel.kAction.connect(self._k_action)
         self.wave_panel.kAutoOption.connect(self._auto_option)
         self.wave_panel.kauto_menu.aboutToShow.connect(self._refresh_auto_menu)
+        self.wave_panel.dialogueAutoChanged.connect(self._dialogue_auto_changed)
         self.wave_panel.adoptTiming.connect(self._adopt_timing)
+        self.wave_panel.positionRequested.connect(self._watch_position)
         self.wave_panel.kEffect.connect(self._k_effect)
         self.wave_panel.kParameters.connect(self._k_parameters)
         self.wave_panel.kUnit.connect(self._k_unit)
@@ -374,6 +415,7 @@ class MainWindow(QMainWindow):
         m = self._menu(mb, "文件(&F)", "project")
         self._act(m, "file.new", self.new_project, "Ctrl+Shift+N")
         self._act(m, "file.open", self.open_project_dialog, "Ctrl+O")
+        self._act(m, "file.close_project", self.close_project).setEnabled(False)
         m.addSeparator()
         self._act(m, "file.save", self.save, "Ctrl+S")
         self.act_ask_save = self._act(m, "file.ask_save", lambda: None)
@@ -386,6 +428,9 @@ class MainWindow(QMainWindow):
         self._act(export_menu, "file.export", self.export)
         self._act(export_menu, "file.export_season", self.export_season)
         self._act(export_menu, "file.export_review_list", self._export_review_list)
+        self._act(m, "file.render_check", self._check_rendering)
+        self._act(m, "file.restore_backup", self._restore_backup)
+        self._act(m, "file.import_changeset", self._import_changeset)
         m.addSeparator()
         self._act(m, "project.template", self.change_template)
         m.addSeparator()
@@ -460,8 +505,8 @@ class MainWindow(QMainWindow):
         self._update_convert_actions()
         self.position_menu = self._menu(m, "位置", "position")
         self.position_actions = {}
-        for action in ("left", "right", "top", "bottom", "alt", "restore"):
-            if action == "restore":
+        for action in ("left", "right", "top", "bottom", "alt", "restore", "scroll_off", "effect", "effect_restore"):
+            if action in ("restore", "scroll_off"):
                 self.position_menu.addSeparator()
             self.position_actions[action] = self._act(
                 self.position_menu, "position." + action, lambda _=False, a=action: self._position_action(a, self.table.selected_gids()))
@@ -488,7 +533,7 @@ class MainWindow(QMainWindow):
         self.act_shift_groups.setProperty("help_anchor", "timing")
         m.aboutToShow.connect(self._update_shift_action)
         self._update_shift_action()
-        for action_id in ("time.adopt", "time.start_minus", "time.start_plus", "time.end_minus", "time.end_plus"):
+        for action_id in ("time.adopt", "time.refind", "time.start_minus", "time.start_plus", "time.end_minus", "time.end_plus"):
             self._act(m, action_id)
         m.addSeparator()
         unify = self._menu(m, "统一两种语言的时间", "unify-times")
@@ -496,7 +541,7 @@ class MainWindow(QMainWindow):
             self._act(unify, "time.unify_" + lane, lambda _=False, lane=lane: self._unify_lane_times(lane)).setProperty(
                 "help_anchor", "unify-times")
         self._act(m, "time.autotime", self._autotime)
-        self.act_dialogue_align = self._act(m, "time.dialogue_align", self._start_dialogue_align)
+        self.act_dialogue_align = self._act(m, "time.dialogue_align", lambda: self._start_dialogue_align())
         self.act_dialogue_align.setProperty("help_anchor", "dialogue-align")
         m.aboutToShow.connect(self._refresh_dialogue_menu)
         self._refresh_dialogue_menu()
@@ -677,6 +722,24 @@ class MainWindow(QMainWindow):
         self.act_traditional_phrases = QAction("同时转换用语（例：软件↔軟體）", self, checkable=True)
         self.act_traditional_phrases.toggled.connect(lambda on: self._set_traditional("phrases", on))
         self.traditional_menu.addAction(self.act_traditional_phrases)
+        self.traditional_menu.addSeparator()
+        from_group = QActionGroup(self)
+        self.traditional_from_actions = {}
+        for key, label, tip in (
+                ("auto", "已是繁体的行保持原字（默认）",
+                 "显示为繁体时按内容分辨每份字幕和每一行：本来就是繁体的行保持原字，不换成地区写法"
+                 "（如「裏」不改成「裡」），只改混在里面的简体字；简体的行照常转换"),
+                ("traditional", "中文都当作繁体，保持原字", "显示为繁体时不分辨，中文行都保持原字，只改混在里面的简体字"),
+                ("simplified", "中文都当作简体，全部转换",
+                 "显示为繁体时不分辨，中文都按简体转成所选用字，已是繁体的字也换成该地区写法（如「裏」→「裡」，即 0.34.4 及更早版本的做法）")):
+            action = QAction(label, self, checkable=True)
+            action.setToolTip(tip)
+            action.setStatusTip(tip)
+            action.setChecked(key == "auto")
+            from_group.addAction(action)
+            self.traditional_menu.addAction(action)
+            action.triggered.connect(lambda _=False, value=key: self._set_traditional("from", value))
+            self.traditional_from_actions[key] = action
         from subkit.core.display import MERGE_KINDS
 
         self.merge_menu = m.addMenu("两行合成一行（中间两个空格）")
@@ -710,6 +773,7 @@ class MainWindow(QMainWindow):
         self._act(check_menu, "tools.check", self.check)
         self._act(check_menu, "tools.check_fonts", self.check_episode_fonts)
         self._act(check_menu, "tools.check_selfref", self.check_self_references)
+        self._act(check_menu, "project.terms", self._open_terms).setEnabled(False)
         review_menu = self._menu(m, "审议", "review-packet")
         self._act(review_menu, "tools.export_review", self.export_review)
         self._act(review_menu, "tools.import_review", self.import_review_answers)
@@ -996,9 +1060,11 @@ class MainWindow(QMainWindow):
         if shortcut is not None:
             self.action_hub.bind_shortcuts(action_id)
         menu.addAction(a)
-        if fn in (self.new_project, self.open_project_dialog, self.add_episode, self.remove_episode, self.merge, self.reanalyze,
+        if fn in (self.new_project, self.open_project_dialog, self.close_project, self.add_episode,
+                  self.remove_episode, self.merge, self.reanalyze,
                   self.change_template, self._passage_library, self._pinyin_settings, self._ruby_settings,
-                  self.save, self.import_review_answers, self._autotime):
+                  self.save, self.import_review_answers, self._autotime, self._check_rendering, self._restore_backup,
+                  self._import_changeset):
             if fn in (self.add_episode, self.merge, self.reanalyze):
                 a.setProperty("help_anchor", "add-episode")
             self._episode_actions.append(a)
@@ -1028,6 +1094,7 @@ class MainWindow(QMainWindow):
         bind("edit.undo", lambda: self.undo())
         bind("edit.redo", lambda: self.redo())
         bind("time.adopt", lambda: None if self._typing() else self._adopt_timing())
+        bind("time.refind", lambda: None if self._typing() else self._refind_timing())
         bind("nav.prev", lambda: self._step_group(-1))
         bind("nav.next", lambda: self._step_group(+1))
         for edge, direction, name in (("start", -1, "start_minus"), ("start", 1, "start_plus"),
@@ -1054,7 +1121,8 @@ class MainWindow(QMainWindow):
         bind("group.hide", lambda: self._toggle_review_flag("hidden"))
         bind("group.mark", lambda: self._toggle_review_flag("marked"))
         bind("file.export", lambda: self.export())
-        for action_id in ("view.karaoke", "play.step_mode", "help.manual"):
+        for action_id in ("file.close_project", "file.render_check", "file.restore_backup", "file.import_changeset",
+                          "project.terms", "view.karaoke", "play.step_mode", "help.manual"):
             self.action_hub.bind_shortcuts(action_id)
         # Compatibility names for existing callers; these are shared QActions.
         # (Alt+E and the other hidden-menu mnemonics go through _hidden_menu_for_key.)
@@ -1408,7 +1476,7 @@ class MainWindow(QMainWindow):
             "原样": "只影响预览和导出，工程原文不变",
             "简体": "只影响预览和导出，工程原文不变",
             "繁体": "只影响预览和导出，工程原文不变",
-            "繁体用字": "选择繁体的地区用字；显示为简体时按该地区的原文用语转换。",
+            "繁体用字": "选择繁体的地区用字；显示为简体时按该地区的原文用语转换。已是繁体的中文默认保持原字。",
             "台湾": "使用台湾用字（默认）。",
             "香港": "使用香港用字。",
             "标准繁体": "使用标准繁体。",
@@ -1437,7 +1505,7 @@ class MainWindow(QMainWindow):
                     continue
                 name = re.sub(r"\(&.\)", "", (action.property("enabled_text") or action.text()).split("\t")[0]).rstrip("…")
                 name = re.sub(r"（[^（）]*）$", "", name)
-                if action not in self.zh_scope_actions.values():
+                if action not in (*self.zh_scope_actions.values(), *self.traditional_from_actions.values()):
                     action.setStatusTip(tips.get(name, action.property("enabled_text") or action.text()))
                 submenu = action.menu()
                 if not action.property("help_anchor"):
@@ -1716,22 +1784,29 @@ class MainWindow(QMainWindow):
                 if candidate is not None and candidate.exists():
                     video = candidate
                     break
+        template = self.project.data.get("template") or {}
         d = TemplateDialog(self, translation_lang=self.project.languages.get("translation", "zh-Hant"),
                            original_lang=self.project.languages.get("original", "ja"),
-                           scheme=(self.project.data.get("template") or {}).get("scheme"), current=current, video=video)
-        if d.exec() != TemplateDialog.DialogCode.Accepted:
-            return
+                           scheme=template.get("scheme"), current=current, video=video,
+                           direction_fonts=template.get("direction_fonts") or {})
         try:
-            path = self.project.replace_template(d.editor.styles_text(), d.editor.scheme())
-        except Exception as exc:
-            QMessageBox.warning(self, APP_NAME, f"换模板失败：{exc}")
+            if d.exec() != TemplateDialog.DialogCode.Accepted:
+                return
+            path = self.project.replace_template(d.editor.styles_text(), d.editor.scheme(),
+                                                 direction_fonts=d.editor.direction_fonts)
+        except (OSError, ValueError) as exc:
+            self._help_message("template", QMessageBox.warning, APP_NAME, f"换模板失败：{exc}")
             return
+        finally:
+            d.deleteLater()
         if self.session is not None:
             from subkit.core.export import ExportCache
 
             self.session.template = self.project.template()
             self.session.export_cache = ExportCache()
             self.session.request_preview()
+        if self._changeset_review is not None:
+            self._changeset_review.refresh()
         self.statusBar().showMessage(f"样式模板已换成 {path.name}（旧模板留在 templates 文件夹）", 8000)
 
     def open_project_dialog(self) -> None:
@@ -1741,29 +1816,168 @@ class MainWindow(QMainWindow):
         if d:
             self.open_project(Path(d))
 
+    def _wait_for_project_lock(self, root: Path, busy: instance.ProjectBusy) -> instance.ProjectLock:
+        deadline = time.monotonic() + self._project_wait_seconds
+        status = self.statusBar()
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            while busy.holder and busy.holder["kind"] == "script" and time.monotonic() < deadline:
+                holder = busy.holder
+                status.showMessage(f"正在等脚本写完《{busy.name}》（{holder['program']}，进程 {holder['pid']}）…")
+                QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    time.sleep(min(0.2, remaining))
+                try:
+                    return instance.lock_project(root, kind="duosub", program="DuoSub")
+                except instance.ProjectBusy as exc:
+                    busy = exc
+            raise busy
+        finally:
+            QApplication.restoreOverrideCursor()
+            status.clearMessage()
+
+    def _lock_project_for_open(self, root: Path) -> instance.ProjectLock | None:
+        while True:
+            try:
+                try:
+                    return instance.lock_project(root, kind="duosub", program="DuoSub")
+                except instance.ProjectBusy as busy:
+                    if busy.holder and busy.holder["kind"] == "script":
+                        return self._wait_for_project_lock(root, busy)
+                    raise
+            except instance.ProjectBusy as busy:
+                holder = busy.holder
+                if holder is None:
+                    message = str(busy)
+                elif holder["kind"] == "duosub":
+                    message = f"《{busy.name}》已经在另一个 DuoSub 里打开。"
+                else:
+                    started = datetime.fromisoformat(holder["since"])
+                    message = (f"《{busy.name}》正在被脚本写入（{holder['program']}，进程 {holder['pid']}，"
+                               f"{started:%H:%M} 开始）。等它写完再打开，免得读到写了一半的文件。")
+                buttons = QMessageBox.StandardButton
+                box = QMessageBox(QMessageBox.Icon.Warning, APP_NAME, message, buttons.Retry | buttons.Cancel, self)
+                box.setTextFormat(Qt.TextFormat.PlainText)
+                box.button(buttons.Retry).setText("重试")
+                box.button(buttons.Cancel).setText("取消")
+                box.help_anchor = "project-lock"
+                app_help.add_help_button(box)
+                try:
+                    if box.exec() != buttons.Retry:
+                        return None
+                finally:
+                    box.deleteLater()
+
     def open_project(self, root: Path) -> None:
-        if self._episode_job is not None:
+        if self._episode_job is not None or self._opening_project or self._closing:
             return
-        project = Project.open(root)
-        if not self.close_session():
+        self._opening_project = True
+        old_lock = new_lock = self._project_lock
+        notice = None
+        try:
+            resolved = Path(root).resolve()
+            if old_lock is None or old_lock.root != resolved:
+                try:
+                    new_lock = self._lock_project_for_open(resolved)
+                except instance.ProjectUnknown as exc:
+                    new_lock = None
+                    name = instance.project_name(resolved)
+                    reason = exc.__cause__ or exc
+                    notice = f"没能给《{name}》加上“已打开”标记（{reason}）。"
+                else:
+                    if new_lock is None:
+                        return
+            project = Project.open(root)
+            if self._terms_dialog is not None and not self._terms_dialog.close():
+                return
+            if not self.close_session():
+                return
+            self._cancel_render_check()
+            if self._render_check_results is not None:
+                self._render_check_results.close()
+            self._auto_process_asked.clear()
+            self.project = project
+            self._project_lock = new_lock
+            if old_lock is not None and old_lock is not new_lock:
+                old_lock.release()
+            self.quick_colours.set_project(self.project)
+            self.people.set_context(self.project)
+            self._apply_language_labels()
+            self.settings.setValue("last_project", str(root))
+            self._update_batch_actions()
+            self.ep_box.blockSignals(True)
+            self.ep_box.clear()
+            self.ep_box.addItems(self.project.episode_ids())
+            self.ep_box.blockSignals(False)
+            self._update_save_state()
+            self._apply_rules()
+            last_ep = self.settings.value(f"last_episode/{self.project.data['id']}")
+            ids = self.project.episode_ids()
+            if ids:
+                self._switch_episode(last_ep if last_ep in ids else ids[0])
+            if notice is not None:
+                self.statusBar().showMessage(notice, 8000)
+        finally:
+            self._opening_project = False
+            if new_lock is not None and new_lock is not self._project_lock:
+                new_lock.release()
+
+    def close_project(self) -> None:
+        if self.project is None or self._episode_job is not None or self._opening_project or self._closing:
             return
-        self._auto_process_asked.clear()
-        self.project = project
-        self.quick_colours.set_project(self.project)
-        self.people.set_context(self.project)
-        self._apply_language_labels()
-        self.settings.setValue("last_project", str(root))
-        self._update_batch_actions()
-        self.ep_box.blockSignals(True)
-        self.ep_box.clear()
-        self.ep_box.addItems(self.project.episode_ids())
-        self.ep_box.blockSignals(False)
-        self._update_save_state()
-        self._apply_rules()
-        last_ep = self.settings.value(f"last_episode/{self.project.data['id']}")
-        ids = self.project.episode_ids()
-        if ids:
-            self._switch_episode(last_ep if last_ep in ids else ids[0])
+        self._opening_project = True
+        try:
+            if self._terms_dialog is not None and not self._terms_dialog.close():
+                return
+            if not self.close_session():
+                return
+            name = self.project.name or self.project.root.name
+            self._cancel_render_check()
+            if self._render_check_results is not None:
+                self._render_check_results.close()
+            if self.watch_mode:
+                self.set_watch_mode(False)
+            if self._inline is not None:
+                self._inline.cancel()
+                self._inline = None
+            if self.tapper.active:
+                self.tapper.cancel()
+            self._clear_episode_view()
+            self.watch.owners = []
+            self.watch.anchors.clear()
+            self.watch.cache_path = None
+            self.player.time, self.player.duration, self.player.paused = 0.0, 0.0, True
+            self.seek_strip.set_time(0.0)
+            self.seek_strip.set_duration(0.0)
+            self.wave.set_span(self.wave.span, center=0)
+            self.wave.set_playhead(0, follow=False)
+            self.lbl_time.setText("0:00:00.00")
+            self.lbl_task.clear()
+            self.progress.hide()
+            self._auto_process_asked.clear()
+            self._recent_speakers = []
+            self.project = None
+            if getattr(self, "tablet", None) is not None:
+                self.tablet.attach(None)
+            self.quick_colours.set_project(None)
+            blocked = self.ep_box.blockSignals(True)
+            self.ep_box.clear()
+            self.ep_box.blockSignals(blocked)
+            self._apply_language_labels()
+            self._apply_rules()
+            self._refresh_k()
+            self._update_counts()
+            self._update_batch_actions()
+            self._update_remove_episode_action()
+            self._update_save_state()
+            lock, self._project_lock = self._project_lock, None
+            if lock is not None:
+                lock.release()
+            self.settings.remove("last_project")
+            self.statusBar().showMessage(f"已关闭《{name}》，脚本现在可以写入它。")
+        finally:
+            self._opening_project = False
 
     def _switch_episode(self, eid: str) -> None:
         if self._episode_job is not None:
@@ -1857,6 +2071,7 @@ class MainWindow(QMainWindow):
         self._restore_episode_position()
         self._load_media(ep)
         self._load_dialogue_cache()
+        self._schedule_auto_dialogue()
         self._apply_position_seek()
         self._apply_speed()
         self._update_counts()
@@ -2001,6 +2216,12 @@ class MainWindow(QMainWindow):
             self._update_save_state()
 
     def _update_save_state(self) -> None:
+        self.action_hub.action("file.close_project").setEnabled(self.project is not None and self._episode_job is None)
+        self.action_hub.action("project.terms").setEnabled(self.project is not None and self._episode_job is None)
+        self.action_hub.action("file.render_check").setEnabled(
+            self.project is not None and self._episode_job is None and self._render_check_job is None)
+        for action in ("file.restore_backup", "file.import_changeset"):
+            self.action_hub.action(action).setEnabled(self.session is not None and self._episode_job is None)
         title = APP_NAME
         if self.project:
             title += f" — {getattr(self.project, 'name', self.project.data['id'])}"
@@ -2063,16 +2284,25 @@ class MainWindow(QMainWindow):
         return True
 
     def close_session(self) -> bool:
-        if not self._confirm_session_close():
-            return False
-        if not self._close_listening():
+        pending, self._dialign_auto_pending = self._dialign_auto_pending, None
+        if not self._confirm_session_close() or not self._close_listening():
+            if pending is not None:
+                self._schedule_auto_dialogue()
             return False
         self.watch.finish_transform(apply=False)
+        if self._changeset_review is not None:
+            self._changeset_review.close()
         self._cancel_dialogue_align()
         if self._dialign_results is not None:
             self._dialign_results.close()
             self._dialign_results.deleteLater()
             self._dialign_results = None
+        if self.wave.dialogue_dirty and self.session is not None and self.project is not None:
+            from .dialogue_alignment import save_records
+            try:
+                save_records(*self._dialogue_cache_args(), self.wave.dialogue_records)
+            except OSError as exc:
+                self.statusBar().showMessage(f"保存台词对齐缓存失败：{exc}", 8000)
         self.wave.set_dialogue_records({})
         self._cancel_auto_karaoke()
         if self._kalign_results is not None:
@@ -2104,6 +2334,7 @@ class MainWindow(QMainWindow):
             self.session.close()
             self.session.disconnect(self)
         self.session = None
+        self._pending_split_cursor = None
         self._pending_position_seek = None
         self._restored_position_time = None
         self._position_media_ready = False
@@ -2119,6 +2350,20 @@ class MainWindow(QMainWindow):
         self._update_transform_action()
         self._update_save_state()
         return True
+
+    def _clear_episode_view(self) -> None:
+        self.current_gid = self.wave.current_gid = None
+        self.table.setModel(None)
+        self.model = self.proxy = None
+        self.editor.set_group(None, None, None, None)
+        self.source.set_data(None, {})
+        self.source.show_group(None)
+        self.wave.set_document(None)
+        self.wave.load(None, None, self.project.cache_dir / "waveform")
+        self.watch.ass = None
+        self.watch.geo.clear()
+        self.watch.set_selected(None)
+        self.player.shutdown()
 
     def _update_remove_episode_action(self) -> None:
         ready = self.project is not None and self.ep_box.currentText() in self.project.episode_ids()
@@ -2160,18 +2405,7 @@ class MainWindow(QMainWindow):
             self._switch_episode(eid)
             QMessageBox.warning(self, APP_NAME, f"移除失败：{exc}")
             return
-        self.current_gid = self.wave.current_gid = None
-        self.table.setModel(None)
-        self.model = self.proxy = None
-        self.editor.set_group(None, None, None, None)
-        self.source.set_data(None, {})
-        self.source.show_group(None)
-        self.wave.set_document(None)
-        self.wave.load(None, None, self.project.cache_dir / "waveform")
-        self.watch.ass = None
-        self.watch.geo.clear()
-        self.watch.set_selected(None)
-        self.player.shutdown()
+        self._clear_episode_view()
         ids = self.project.episode_ids()
         self.ep_box.blockSignals(True)
         self.ep_box.clear()
@@ -2251,6 +2485,8 @@ class MainWindow(QMainWindow):
     def _start_episode_job(self, job) -> None:
         if self._episode_job is not None:
             return
+        if self._changeset_review is not None:
+            self._changeset_review.close()
         self._episode_job = job
         self._episode_action_states = [(a, a.isEnabled()) for a in self._episode_actions]
         for action, _enabled in self._episode_action_states:
@@ -2411,6 +2647,7 @@ class MainWindow(QMainWindow):
         ep = self.session.episode
         rel = ep.settings()["release"]
         lang = self.project.languages.get("translation", "zh-Hant")
+        has_chinese = any(m.lang.lower().startswith("zh") for m in ep.document.members.values())
         base = (ep.video.with_suffix("") if ep.video else ep.dir / "exports" / ep.id)
         default = Path(str(base) + f".{lang}.ass")
         k = 1
@@ -2419,19 +2656,26 @@ class MainWindow(QMainWindow):
             k += 1
         d = ExportDialog(self, default_path=str(default), include_actor=rel.get("include_actor", True),
                          include_comments=rel.get("include_source_comments", False), blur=float(rel.get("blur", 0.0)),
-                         name_format=self.settings.value("export/name_format", "short"),
-                         has_chinese=any(m.lang.lower().startswith("zh") for m in ep.document.members.values()),
-                         zh_both=self.settings.value("export/zh_both", False, type=bool))
+                         name_format=release_pref(self.project, self.settings, "name_format", "short"),
+                         has_chinese=has_chinese,
+                         zh_both=release_pref(self.project, self.settings, "zh_both", False))
         if d.exec() != ExportDialog.DialogCode.Accepted:
             return
-        self.settings.setValue("export/name_format", d.name_format.currentData())
-        from subkit.core.season_export import script_targets
+        name_format = d.name_format.currentData()
         both = d.zh_both.isChecked()
+        prefs = {"name_format": name_format}
+        if has_chinese:
+            prefs["zh_both"] = both
+        try:
+            save_release_prefs(self.project, prefs)
+        except (OSError, ValueError) as exc:
+            self._help_message("export", QMessageBox.warning, APP_NAME, f"导出失败：{exc}")
+            return
+        from subkit.core.season_export import script_targets
+
         reference_enabled = d.reference.isChecked()
         reference_path = Path(d.reference_path.text().strip()) if reference_enabled and d.reference_path.text().strip() else None
         reference_options = {"reference_enabled": True, "reference_path": reference_path} if reference_enabled else {}
-        if not d.zh_both.isHidden():
-            self.settings.setValue("export/zh_both", both)
         out = Path(d.path.text())
         targets = [p for _, p in script_targets(out)] if both else [out]
         for i, target in enumerate(targets):
@@ -2461,7 +2705,7 @@ class MainWindow(QMainWindow):
                 return
         try:
             result = self._run_export_job(include_actor=d.actor.isChecked(), include_source_comments=d.comments.isChecked(),
-                                          blur=d.blur.value(), video_height=1080, name_format=d.name_format.currentData(), zh_both=both,
+                                          blur=d.blur.value(), video_height=1080, name_format=name_format, zh_both=both,
                                           annotation_order=d.annotation_order.currentData(), **reference_options)
             if result is None:
                 return
@@ -2527,7 +2771,8 @@ class MainWindow(QMainWindow):
             lines.append(f"批量替换：{rep.replacement_lines} 行、{rep.replacement_matches} 处，"
                          f"其中删除 {rep.replacement_deleted} 个字（编辑原文不变）")
         if rep.zh_script == "traditional":
-            lines.append(f"中文显示为繁体：{rep.zh_lines} 行（{rep.zh_variant}）")
+            lines.append(f"中文显示为繁体：{rep.zh_lines} 行（{rep.zh_variant}）"
+                         + (f"；{rep.zh_kept} 行原文已是繁体，保持原字" if rep.zh_kept else ""))
         elif rep.zh_script == "simplified":
             lines.append(f"中文显示为简体：{rep.zh_lines} 行")
         if rep.karaoke_lines:
@@ -2535,6 +2780,8 @@ class MainWindow(QMainWindow):
                                                           if rep.karaoke_unfinished else "，全部完成"))
         if rep.positions_overridden:
             lines.append(f"位置：{rep.positions_overridden} 行原字幕自带的位置标签在输出里换成了你设置的位置（原字幕不变）")
+        if rep.scroll_effects_scaled:
+            lines.append(f"滚动特效：{rep.scroll_effects_scaled} 行原字幕的画布和模板不同，滚动速度和范围按模板画布换算")
         if rep.karaoke_stripped:
             lines.append(export_stripped_text(rep.karaoke_stripped))
         if rep.not_timed:
@@ -2573,7 +2820,8 @@ class MainWindow(QMainWindow):
             with self.session.lock:
                 current = copy.deepcopy(self.session.episode)
         job = SeasonExportJob(self.project, items, current, check_fonts, include_review=include_review, video_height=1080,
-                              name_format=self.settings.value("export/name_format", "short"), annotation_order=annotation_order,
+                              name_format=release_pref(self.project, self.settings, "name_format", "short"),
+                              annotation_order=annotation_order,
                               **reference_options)
         progress = ExportProgress(self)
         progress.setWindowTitle("正在导出整季…")
@@ -2670,6 +2918,7 @@ class MainWindow(QMainWindow):
 
         from subkit.core.review import write_packet
         from subkit.core.display import DisplayRules
+        from subkit.core.terms import TERMS_PATH, load_terms
         ep = self.session.episode
         chars = self.project.character_book()
         langs = self.project.languages
@@ -2677,7 +2926,8 @@ class MainWindow(QMainWindow):
             md, jl = write_packet(self.session.doc, ep.dir / "review", episode=ep.id, stamp=_time.strftime("%Y%m%d-%H%M%S"),
                                   orig_lang=langs.get("original", "ja"), trans_lang=langs.get("translation", "zh"), chars=chars,
                                   pinyin_mode=self.project.pinyin_mode,
-                                  display=DisplayRules.from_settings(self.project.settings()))
+                                  display=DisplayRules.from_settings(self.project.settings()),
+                                  terms=load_terms(self.project.root / TERMS_PATH))
         except Exception as exc:
             QMessageBox.warning(self, APP_NAME, f"导出审议包失败：{exc}")
             return
@@ -2828,6 +3078,178 @@ class MainWindow(QMainWindow):
         finally:
             dialog.deleteLater()
 
+    def _open_terms(self) -> None:
+        if self.project is None or self._episode_job is not None or self._closing:
+            return
+        if self._terms_dialog is None:
+            from subkit.core.terms import TERMS_PATH, load_terms
+            from .views.terms_dialog import TermsDialog
+
+            try:
+                terms = load_terms(self.project.root / TERMS_PATH)
+            except (OSError, ValueError) as exc:
+                self._help_message("terms", QMessageBox.warning, "无法打开术语表", str(exc))
+                return
+            self._terms_dialog = TermsDialog(
+                self.project, terms or (), current_session=lambda: self.session,
+                jump=self._jump_tool_group, parent=self)
+            self._terms_dialog.finished.connect(self._close_terms_dialog)
+        self._terms_dialog.show()
+        self._terms_dialog.raise_()
+        self._terms_dialog.activateWindow()
+
+    @Slot(int)
+    def _close_terms_dialog(self, _result) -> None:
+        self._terms_dialog = None
+
+    def _check_rendering(self) -> None:
+        if self.project is None or self._episode_job is not None or self._render_check_job is not None or self._closing:
+            return
+        from subkit.core.readonly import ReadOnlyProject
+        from .views.render_check import RenderCheckJob, choose_scope
+
+        scope = choose_scope(self, has_current=self.session is not None)
+        if scope is None:
+            return
+        current = None
+        if self.session is not None:
+            with self.session.lock:
+                current = copy.deepcopy(self.session.episode)
+        project = ReadOnlyProject(self.project.root, copy.deepcopy(self.project.data))
+        if scope == "整季":
+            entries = [(entry["id"], entry["path"]) for entry in project.data.get("episodes", [])]
+        else:
+            entries = [(current.id, current.dir)]
+        if self._render_check_results is not None:
+            self._render_check_results.close()
+        job = self._render_check_job = RenderCheckJob(project, entries, current)
+        job.signals.progress.connect(self._render_check_progress)
+        job.signals.finished.connect(self._finish_render_check)
+        self.action_hub.action("file.render_check").setEnabled(False)
+        self.lbl_render_check.setText("正在检查渲染…")
+        self.lbl_render_check.show()
+        self.btn_render_check_cancel.setEnabled(True)
+        self.btn_render_check_cancel.show()
+        job_pool.start(job)
+
+    @Slot(int, int, str)
+    def _render_check_progress(self, index, total, eid) -> None:
+        job = self._render_check_job
+        if job is not None and not job.cancelled.is_set():
+            self.lbl_render_check.setText(f"检查渲染 {index}/{total} · {eid}")
+
+    def _cancel_render_check(self) -> None:
+        job = self._render_check_job
+        if job is not None:
+            job.cancel()
+            self.lbl_render_check.setText("正在取消渲染检查…")
+            self.btn_render_check_cancel.setEnabled(False)
+
+    @Slot()
+    def _finish_render_check(self) -> None:
+        from .views.render_check import RenderCheckDialog
+
+        job, self._render_check_job = self._render_check_job, None
+        self.lbl_render_check.hide()
+        self.btn_render_check_cancel.hide()
+        self._update_save_state()
+        if self._render_check_close_pending:
+            self._render_check_close_pending = False
+            QTimer.singleShot(0, self.close)
+        elif job.cancelled.is_set():
+            self.statusBar().showMessage("已取消渲染检查", 6000)
+        elif job.error is not None:
+            self._help_message("render-check", QMessageBox.warning, APP_NAME, f"检查渲染失败：{job.error}")
+        else:
+            dialog = self._render_check_results = RenderCheckDialog(job.issues, self)
+            dialog.finished.connect(self._close_render_check_results)
+            dialog.jumpRequested.connect(self._jump_render_issue)
+            dialog.show()
+
+    @Slot(int)
+    def _close_render_check_results(self, _result) -> None:
+        self._render_check_results = None
+
+    @Slot(str, str)
+    def _jump_render_issue(self, eid, gid) -> None:
+        if self.project is None or self._episode_job is not None:
+            return
+        if eid not in self.project.episode_ids():
+            self.statusBar().showMessage(f"工程里已没有 {eid}", 6000)
+            return
+        self._switch_episode(eid)
+        session = self.session
+        if session is None or session.episode.id != eid:
+            return
+        if not self._jump_tool_group(gid):
+            self.statusBar().showMessage("找不到这一组字幕，可重新检查渲染", 6000)
+
+    def _jump_tool_group(self, gid: str) -> bool:
+        session = self.session
+        if session is None:
+            return False
+        try:
+            group = session.doc.group(gid)
+        except KeyError:
+            return False
+        index = self.proxy.mapFromSource(self.model.index(self.model.row_of(gid), 0))
+        if not index.isValid():
+            self.filter_box.setCurrentText("全部")
+        self.select_group(gid, seek=False, restore=True)
+        video = session.episode.video
+        if video is not None and video.is_file() and group.members:
+            self._pending_position_seek = (session, session.doc.group_time(group)[0])
+            self._apply_position_seek()
+        return True
+
+    def _jump_changeset(self, gid: str) -> None:
+        if not self._jump_tool_group(gid):
+            self.statusBar().showMessage("找不到这一组字幕", 6000)
+
+    def _import_changeset(self) -> None:
+        session = self.session
+        if session is None or self._episode_job is not None or self._closing:
+            return
+        from subkit.core.changeset import load_changeset
+        from .views.changeset_review import ChangesetReviewDialog
+
+        path, _ = QFileDialog.getOpenFileName(self, "导入变更单（逐条批准）", "", "变更单 (*.json)")
+        if not path or session is not self.session or self._episode_job is not None or self._closing:
+            return
+        try:
+            dialog = ChangesetReviewDialog(session, load_changeset(Path(path)), self)
+        except (OSError, ValueError) as exc:
+            self._help_message("changeset", QMessageBox.warning, APP_NAME, f"无法导入变更单：{exc}")
+            return
+        if self._changeset_review is not None:
+            self._changeset_review.close()
+        self._changeset_review = dialog
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.finished.connect(self._close_changeset_review)
+        dialog.jumpRequested.connect(self._jump_changeset)
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _close_changeset_review(self, _result) -> None:
+        self._changeset_review = None
+
+    def _restore_backup(self) -> None:
+        if self.session is None or self._episode_job is not None or self._closing:
+            return
+        from .views.backups_dialog import BackupsDialog
+
+        try:
+            dialog = BackupsDialog(self.session, self)
+        except OSError as exc:
+            self._help_message("backups", QMessageBox.warning, APP_NAME, f"无法列出备份：{exc}")
+            return
+        try:
+            if dialog.exec() == QDialog.DialogCode.Accepted and dialog.restored_label is not None:
+                self.statusBar().showMessage(f"已从备份还原：{dialog.restored_label}（Ctrl+Z 撤销）", 8000)
+        finally:
+            dialog.deleteLater()
+
     def _run_export_job(self, *, fonts_only=False, **options):
         if self._export_job is not None or self._closing:
             return None
@@ -2917,7 +3339,7 @@ class MainWindow(QMainWindow):
             self.wave.current_gid = gid
             self.wave.update()
             self.watch.set_selected(gid)
-            if seek:
+            if seek and g.members:                     # an emptied group has no time; stay where the video is
                 self.player.seek(doc.group_time(g)[0] / 1000.0, exact=False)
             self._group_select_timer.start()
             return
@@ -2972,14 +3394,15 @@ class MainWindow(QMainWindow):
         self._refresh_group_panels(g)
         self.wave.current_gid = gid
         s, e = doc.group_time(g)
-        # After an edit the zoomed-in view stays put while any part of the group is still on screen.
-        if not (keep_view and s < self.wave.t0 + self.wave.span and self.wave.t0 < e):
+        # After an edit the zoomed-in view stays put while any part of the group is still on screen.  An emptied
+        # group has no time: the waveform and the video stay where they are (not 0:00).
+        if g.members and not (keep_view and s < self.wave.t0 + self.wave.span and self.wave.t0 < e):
             self.wave.show_range(s, e)
         self.watch.set_selected(gid)
         self._update_transform_action()
         self._refresh_k()
         self._update_position_actions()
-        if seek:
+        if seek and g.members:
             self.player.seek(s / 1000.0)
 
     def _on_table_group(self, gid: str) -> None:
@@ -3218,6 +3641,16 @@ class MainWindow(QMainWindow):
         self.wave_panel.btn_step.setChecked(on)
         self.wave_panel.btn_step.blockSignals(False)
 
+    def _video_fps(self) -> float | None:
+        mpv = self.player.mpv
+        if mpv is None:
+            return None
+        try:
+            fps = float(mpv.get("container-fps"))
+        except (RuntimeError, ValueError, TypeError):
+            return None
+        return fps if 0 < fps < float("inf") else None
+
     def _frame_duration(self) -> float:
         fps = 24000 / 1001
         try:
@@ -3228,14 +3661,21 @@ class MainWindow(QMainWindow):
             pass
         return 1 / fps
 
+    def _step_groups(self) -> list:
+        """逐段播放 stops: dialogue and songs (songs only in the karaoke layout) that put text on screen."""
+        doc = self.session.doc
+        groups = [g for g in doc.groups if g.kind in ("dialogue", "song")
+                  and (self.edit_layout != "karaoke" or g.kind == "song")]
+        return shown_groups(groups, doc.members, events=self.watch.ass.events if self.watch.ass is not None else None,
+                            owners=self.watch.owners)
+
     def _step_playback(self) -> None:
         if not self.session:
             return
         self._flush_group_selection()
         doc = self.session.doc
         ms, frame_ms = self.player.time * 1000, self._frame_duration() * 1000
-        groups = [g for g in doc.groups if g.kind in ("dialogue", "song")
-                  and (self.edit_layout != "karaoke" or g.kind == "song")]
+        groups = self._step_groups()
 
         # mpv reports a frame-aligned time that can lie a few ms before the stop point (the group start
         # when there is no fade-in); without this margin the same group counts as "next" again and Space
@@ -3260,8 +3700,9 @@ class MainWindow(QMainWindow):
         else:
             later = sorted((g for g in groups if doc.group_time(g)[0] > ms + early),
                            key=lambda g: doc.group_time(g)[0])
-            if not later:
-                self.statusBar().showMessage("已经是最后一组", 4000)
+            if not later:                              # past the last subtitle: play the rest of the video
+                self.statusBar().showMessage("后面没有字幕了，播放到结尾", 4000)
+                self.player.play()
                 return
             target = later[0]
             s, e = doc.group_time(target)
@@ -3276,7 +3717,11 @@ class MainWindow(QMainWindow):
         if not (self.session and self.current_gid):
             return
         self._flush_group_selection()
-        s, e = self.session.doc.group_time(self.session.doc.group(self.current_gid))
+        group = self.session.doc.group(self.current_gid)
+        if not group.members:                          # an emptied group has no time: nothing to play
+            self.statusBar().showMessage("这一组是空的，没有可播放的时间", 4000)
+            return
+        s, e = self.session.doc.group_time(group)
         frame = self._frame_duration()
         self._step_select_gid = None
         self._group_playback_gid = self.current_gid
@@ -3292,8 +3737,14 @@ class MainWindow(QMainWindow):
         waveform does not pop up for it (that read as falling back to F10)."""
         if self._typing() or not self.session:
             return
+        if d < 0 and self._just_played_gid():
+            self._play_key("S")                        # ← between groups replays the group just played
+            return
         doc = self.session.doc
-        groups = [g for g in doc.groups if g.kind in ("dialogue", "song")]
+        # Only groups with text to show (as 逐段播放 and the tablet): a hidden, blank or drawing-only group has nothing
+        # to show, and an emptied group has no time at all — ← onto one (巌窟王 E05) jumped back to 0:00.  Judged
+        # by the document, so a group added a moment ago counts before the preview has caught up.
+        groups = shown_groups([g for g in doc.groups if g.kind in ("dialogue", "song")], doc.members)
         if not groups:
             return
         ids = [g.id for g in groups]
@@ -3308,6 +3759,24 @@ class MainWindow(QMainWindow):
             return
         self.select_group(ids[i], seek=False)
         self.play_group(show_wave=not (self.watch_mode and not self.wave_panel.pinned()))
+
+    def _just_played_gid(self) -> Optional[str]:
+        """逐段播放: the current group has finished and Space has moved on, but the next group has not been
+        reached yet — the group just played (its replay is what ← means here), else None."""
+        if not (self.act_step_playback.isChecked() and self.session and self.current_gid):
+            return None
+        doc = self.session.doc
+        try:
+            group = doc.group(self.current_gid)
+        except (KeyError, ValueError):
+            return None
+        _s, e = doc.group_time(group)
+        t = self.player.time * 1000
+        if t < e:
+            return None
+        upcoming = [doc.group_time(g)[0] for g in self._step_groups() if doc.group_time(g)[0] >= e]
+        heading = self._step_select_gid is not None and self._step_select_gid != self.current_gid
+        return self.current_gid if not upcoming or t < min(upcoming) or heading else None
 
     def _step_group(self, d: int) -> None:
         if not (self.session and self.current_gid):
@@ -3326,7 +3795,8 @@ class MainWindow(QMainWindow):
         if move:
             doc = self.session.doc
             i = doc.group_index(self.current_gid)
-            nxt = next((g for g in doc.groups[i + 1:] if g.kind == "dialogue" and g.state != "confirmed"), None)
+            nxt = next((g for g in doc.groups[i + 1:]
+                        if g.kind == "dialogue" and g.state != "confirmed" and g.members), None)
             if nxt is not None:
                 self.select_group(nxt.id, seek=False)
                 self.play_group()
@@ -3667,6 +4137,9 @@ class MainWindow(QMainWindow):
                                                            "head_to_prev" if to_prev else "tail_to_next", at=pos))
 
     def _on_action(self, name: str) -> None:
+        if name == "split":
+            self._split_at_cursor()
+            return
         self._flush_group_selection()
         if not (self.session and self.current_gid):
             return
@@ -3679,23 +4152,81 @@ class MainWindow(QMainWindow):
         elif name == "merge":
             if self._edit(lambda: ed.merge_with_next(gid)) and ed.merge_note:
                 self.statusBar().showMessage(ed.merge_note, 6000)
-        elif name == "split":
-            pos = self.editor.jp_cursor()
-            g = self.session.doc.group(gid)
-            n_cn = sum(1 for m in g.members if self.session.doc.members[m].lane == "translation")
-            new = None
-
-            def do() -> None:
-                nonlocal new
-                new = ed.split(gid, jp_at=pos, cn_member_index=1 if n_cn >= 2 else None)
-            self._edit(do)
         elif name == "unlink":
             self._edit(lambda: ed.unlink(gid))
         elif name == "confirm_next":
             self.confirm_next()
 
+    def _split_key_text(self) -> str:
+        scene = "watch" if self.watch_mode else "main"
+        keys = self.action_hub.registry.effective_keys("group.split", scene)
+        return QKeySequence(keys[0]).toString(QKeySequence.SequenceFormat.NativeText) if keys else ""
+
+    def _split_message(self, message: str) -> None:
+        self.statusBar().showMessage(message, 6000)
+        if self.watch_mode:
+            self.player.message(message)
+
+    def _split_at_cursor(self) -> None:
+        if self._episode_job is not None or not self.session:
+            return
+        doc = self.session.doc
+        inline = self._inline
+        if inline is not None and inline.isVisible():
+            if inline.composing():
+                return
+            mid, pos = inline.split_cursor()
+            member = doc.members[mid]
+            if member.lane != "original":
+                self._split_message("按原文的光标拆分：按 Tab 切到原文，把光标放到要拆开的地方")
+                return
+            gid = member.group
+            inline.close()  # The normal apply path records pending text before the split.
+            self._do_split(gid, pos)
+            return
+        if self.watch_mode:
+            gid = self._watch_target_gid()
+            if gid is None:
+                self.player.message("先点一下要改的字幕")
+                return
+            member = next((m for m in doc.members_of(doc.group(gid), lane="original") if m.role != "comment"), None)
+            if member is None:
+                self.statusBar().showMessage("这一组没有原文", 4000)
+                self.player.message("这一组没有原文")
+                return
+            pos = natural_split_point(member) or sum(len(run.text) for run in member.runs if run.kind != "tag")
+            self._pending_split_cursor = (member.id, pos)
+            self._watch_inline_lane("original")
+            key = self._split_key_text()
+            self._split_message(f"把光标放到要拆开的地方，再按 {key}（Esc 取消）" if key else
+                                "把光标放到要拆开的地方，再用「在光标处拆分」（Esc 取消）")
+            return
+        self._flush_group_selection()
+        if self.current_gid:
+            self._do_split(self.current_gid, self.editor.jp_cursor())
+
+    def _do_split(self, gid: str, pos: Optional[int]) -> None:
+        doc = self.session.doc
+
+        def apply() -> None:
+            try:
+                tail_gid = self.session.editor.split(gid, jp_at=pos, translations="copy")
+            except ValueError as exc:
+                self._split_message(str(exc))
+                return
+            if tail_gid is None:
+                return
+            if self.current_gid != gid or (self.watch_mode and self.watch.selected != gid):
+                self.select_group(gid)
+            head, tail = ({m.lang for m in doc.members_of(doc.group(group_id), lane="translation")
+                           if m.role != "comment"} for group_id in (gid, tail_gid))
+            self._split_message("已拆成两组，两组都带原来的译文，删掉各自不要的部分（Ctrl+Z 撤销）"
+                                if head & tail else "已拆成两组（Ctrl+Z 撤销）")
+
+        self._edit(apply)
+
     def _on_text(self, mid: str, text: str) -> None:
-        self._edit(lambda: self.session.editor.replace_editor_text(mid, text))
+        self._edit(lambda: self.session.editor.replace_editor_text(mid, text, manual=True))
 
     def _add_language_text(self, gid, lane, text):
         self._apply_missing_language({gid: text}, lane)
@@ -3716,7 +4247,7 @@ class MainWindow(QMainWindow):
             dialog.activateWindow()
             return
         try:
-            if self._kalign_context is not None or self._dialign_context is not None:
+            if self._kalign_context is not None or self._foreground_dialogue_active():
                 raise ValueError("自动对轴正在使用识别模型，请完成或取消后再听译")
             session, ep = self.session, self.session.episode
             if not ep.video:
@@ -3730,6 +4261,7 @@ class MainWindow(QMainWindow):
             cn = " ／ ".join(plain_text(m.text) for m in session.doc.members_of(g) if m.lane == "translation")
             request = ListeningRequest(str(ep.video), track, start, end, known_originals=known,
                                        translation=cn, semantic=True)
+            self._yield_background_dialogue()
             factory = self.listening_dialog_factory or ListeningDialog
             dialog = factory(request, cn, self)
             context = self._listening_context = {"session": session, "project": self.project,
@@ -3878,6 +4410,39 @@ class MainWindow(QMainWindow):
             return
         self._edit(lambda: self.session.editor.set_group_time(
             self.current_gid, start=times[0], end=times[1], label="采用建议时间", source="adopted"))
+
+    def _refind_timing(self) -> None:
+        from .dialogue_alignment import eligible, realign_group
+
+        if self.edit_layout == "karaoke":
+            return
+        self._flush_group_selection()
+        if not (self.session and self.current_gid):
+            return
+        doc = self.session.doc
+        group = doc.group(self.current_gid)
+        if group.kind != "dialogue" or "hidden" in group.flags:
+            return
+        if self.wave.dialogue_aligner is None:
+            self.statusBar().showMessage("这一集还没有台词对齐结果，先运行「精确对话轴」", 6000)
+            return
+        if not any(eligible(member) for member in doc.members_of(group)):
+            self.statusBar().showMessage("这一组没有可对齐的日文台词", 6000)
+            return
+        if realign_group(doc, group, self.wave.dialogue_records, self.wave.dialogue_aligner,
+                         follow_user=self.wave.dialogue_follow_user, force_near=True):
+            self.wave.dialogue_dirty = True
+        if not self.wave.hint_lines:
+            self.wave_panel.btn_hint_lines.setChecked(True)
+        self.wave_panel.sync_hint_padding()
+        hint = self.wave._current_dialogue_hint()
+        if hint.get("suggested") is None:
+            text = "当前位置附近没有找到建议"
+        elif hint.get("source") == "aligned":
+            text = "已按当前位置重找建议"
+        else:
+            text = "当前位置附近没有认出这句台词，改用人声能量建议"
+        self.statusBar().showMessage(text, 6000)
 
     def _play_key(self, key: str) -> None:
         """Aegisub's play keys: S group, Q 0.5 s before, W 0.5 s after, D first 0.5 s, E last 0.5 s."""
@@ -4515,9 +5080,11 @@ class MainWindow(QMainWindow):
             self._remember_edit_layout()
         self.watch_mode = on
         self.watch.watch_mode = on                       # the paused-picture border belongs to F10 / F11 only
+        self.wave_panel.set_watch_mode(on)
         self.watch.redraw()
         self.action_hub.set_scene("watch" if on else "main")
         if not on:
+            self._pending_split_cursor = None
             self.watch.finish_transform(apply=True)     # user-initiated mode exit applies
         self._update_transform_action()
         self.player.autohide = on
@@ -4678,46 +5245,127 @@ class MainWindow(QMainWindow):
         from subkit.kalign import available
         ready = available()[0]
         self.act_dialogue_align.setEnabled(bool(ready and self.session and self.session.episode.video
-                                               and self._dialign_context is None and self._kalign_context is None))
+                                               and not self._foreground_dialogue_active() and self._kalign_context is None))
         self.act_dialogue_align.setToolTip("" if ready else
             "需要安装 torch、torchaudio、transformers、demucs（见说明「自动 K 轴」）")
 
-    def _load_dialogue_cache(self):
-        from .dialogue_alignment import load_records
+    def _dialogue_cache_args(self):
         ep = self.session.episode
-        records = load_records(ep.video, (getattr(ep, "data", {}).get("media") or {}).get("audio_track"),
-                               self.project.cache_dir)
-        self.wave.set_dialogue_records(records)
+        track = (getattr(ep, "data", {}).get("media") or {}).get("audio_track")
+        return ep.video, track, self.project.cache_dir
+
+    def _load_dialogue_cache(self):
+        from .dialogue_alignment import load_aligner, load_records
+        args = self._dialogue_cache_args()
+        self.wave.set_dialogue_records(load_records(*args), load_aligner(*args))
         self.wave_panel.recalibrate_dialogue_padding()
 
-    def _start_dialogue_align(self):
+    def _schedule_auto_dialogue(self):
+        session = self.session
+        if session is None:
+            return
+        pending = self._dialign_auto_pending = object()
+
+        def start_if_current():
+            if self._dialign_auto_pending is pending:
+                self._dialign_auto_pending = None
+                if self.session is session:
+                    self._maybe_start_auto_dialogue()
+
+        QTimer.singleShot(1500, self, start_if_current)
+
+    def _maybe_start_auto_dialogue(self):
+        from subkit.kalign import available
+        from .dialogue_alignment import cache_complete
+
+        if (self.session is None or self._closing or self._asking_close or self._export_close_pending
+                or self._dialign_models_missing
+                or self.settings.value("dialogue/auto_analysis", "auto") != "auto"
+                or self._dialign_context is not None or self._kalign_context is not None
+                or self._listening_context is not None or not available()[0]):
+            return
+        video, track, directory = self._dialogue_cache_args()
+        if video and Path(video).is_file() and not cache_complete(video, track, directory):
+            self._start_dialogue_align(background=True)
+
+    def _dialogue_auto_changed(self, mode):
+        if mode == "auto":
+            self._schedule_auto_dialogue()
+        elif mode == "manual":
+            self._dialign_auto_pending = None
+            self._stop_background_dialogue("已停止后台精确对话轴")
+
+    def _foreground_dialogue_active(self):
+        context = self._dialign_context
+        return context is not None and not context["background"]
+
+    def _stop_background_dialogue(self, message):
+        context = self._dialign_context
+        if context is not None and context["background"]:
+            self._cancel_dialogue_align()
+            self.statusBar().showMessage(message, 6000)
+
+    def _yield_background_dialogue(self):
+        self._stop_background_dialogue("已停止后台精确对话轴，下次打开这一集时继续")
+
+    def _start_dialogue_align(self, background=False):
         from subkit.kalign import available
         from subkit.kalign.request import build_dialogue_request
-        if not self.session or not available()[0] or self._dialign_context is not None or self._kalign_context is not None or self._listening_context is not None:
+
+        if (not self.session or not available()[0] or self._kalign_context is not None
+                or self._listening_context is not None):
             return
+        context = self._dialign_context
+        if context is not None:
+            if not background and context["background"]:
+                context["background"] = False
+                self.lbl_dialign.hide()
+                self.btn_dialign_cancel.hide()
+                self._refresh_dialogue_menu()
+                self._show_dialogue_progress(context)
+            return
+
+        self._dialign_auto_pending = None
+        context = self._dialign_context = {"session": self.session, "device": None,
+                                           "background": background, "label": "读取音频"}
         try:
-            ep = self.session.episode
-            if not ep.video:
+            video, track, directory = self._dialogue_cache_args()
+            if not video:
                 raise ValueError("这一集没有视频")
-            request, meta = build_dialogue_request(self.session.doc, video=ep.video,
-                audio_track=(getattr(ep, "data", {}).get("media") or {}).get("audio_track"),
-                cache_dir=self.project.cache_dir)
-            context = self._dialign_context = {"session": self.session, "meta": meta, "device": None}
+            try:
+                request, context["meta"] = build_dialogue_request(
+                    self.session.doc, video=video, audio_track=track, cache_dir=directory,
+                    options={"allow_download": False} if background else None)
+            except ValueError:
+                if not background:
+                    raise
+                self._finish_dialogue_align(context)
+                return
             runner = self._dialign_runner = self.kalign_runner_factory(self)
             runner.progress.connect(lambda value: self._dialogue_progress(context, value))
             runner.finished.connect(lambda result: self._dialogue_finished(context, result))
             runner.failed.connect(lambda error: self._dialogue_failed(context, error))
             runner.cancelled.connect(lambda: self._finish_dialogue_align(context))
-            dialog = self._dialign_dialog = app_help.ProgressDialog("精确对话轴：读取音频", "取消", 0, 0, self)
-            dialog.help_anchor = "dialogue-align"
-            dialog.setWindowTitle("精确对话轴")
-            dialog.setMinimumDuration(0)
-            dialog.setAutoClose(False)
-            dialog.canceled.connect(self._cancel_dialogue_align)
-            dialog.show()
+            self._refresh_dialogue_menu()
+            if background:
+                self._update_dialogue_progress(context)
+                self.lbl_dialign.show()
+                self.btn_dialign_cancel.show()
+            else:
+                self._show_dialogue_progress(context)
             runner.start(request)
         except Exception as exc:
-            self._dialogue_failed(self._dialign_context, str(exc))
+            self._dialogue_failed(context, str(exc))
+
+    def _show_dialogue_progress(self, context):
+        dialog = self._dialign_dialog = app_help.ProgressDialog("", "取消", 0, 0, self)
+        dialog.help_anchor = "dialogue-align"
+        dialog.setWindowTitle("精确对话轴")
+        dialog.setMinimumDuration(0)
+        dialog.setAutoClose(False)
+        dialog.canceled.connect(self._cancel_dialogue_align)
+        self._update_dialogue_progress(context)
+        dialog.show()
 
     def _dialogue_progress(self, context, value):
         if self._dialign_context is not context:
@@ -4727,15 +5375,29 @@ class MainWindow(QMainWindow):
         labels = {"extract": "读取音频", "download": "下载模型（约 2.5 GB，只需一次）",
                   "separate": "分离人声", "model1": "识别（1/2）", "model2": "识别（2/2）",
                   "align": f"对齐台词（{value.get('done', 0)}/{value.get('total', 0)}）", "done": "对齐台词"}
-        label = "精确对话轴：" + labels.get(value.get("stage"), "读取音频")
-        if context["device"] == "cpu":
-            label += "\n没有可用的显卡，CPU 上需要 15–20 分钟"
-        self._dialign_dialog.setLabelText(label)
+        context["label"] = labels.get(value.get("stage"), "读取音频")
+        self._update_dialogue_progress(context)
+
+    def _update_dialogue_progress(self, context):
+        stage = context["label"]
+        cpu = context["device"] == "cpu"
+        if context["background"]:
+            label = "精确对话轴（后台）：" + stage
+            if cpu:
+                label += "（没有可用的显卡，约需 15–20 分钟）"
+            self.lbl_dialign.setText(label)
+        else:
+            label = "精确对话轴：" + stage
+            if cpu:
+                label += "\n没有可用的显卡，CPU 上需要 15–20 分钟"
+            self._dialign_dialog.setLabelText(label)
 
     def _finish_dialogue_align(self, context):
         if context is None or self._dialign_context is not context:
             return False
         self._dialign_context = None
+        self.lbl_dialign.hide()
+        self.btn_dialign_cancel.hide()
         runner, self._dialign_runner = self._dialign_runner, None
         if self._dialign_dialog is not None:
             self._dialign_dialog.close()
@@ -4749,51 +5411,88 @@ class MainWindow(QMainWindow):
         return current
 
     def _cancel_dialogue_align(self):
+        self._dialign_auto_pending = None
         context, runner = self._dialign_context, self._dialign_runner
         self._finish_dialogue_align(context)  # Invalidate callbacks before cancel processes Qt signals.
         if runner is not None:
             runner.cancel()
 
     def _dialogue_failed(self, context, error):
-        if context is not None and not self._finish_dialogue_align(context):
+        if self._finish_dialogue_align(context):
+            self._show_dialogue_failure(error, background=context["background"])
+
+    def _show_dialogue_failure(self, error, *, background):
+        from subkit.kalign.worker import MODELS_MISSING
+        if not background and error == MODELS_MISSING:
+            # A background run taken over from the menu may not download; start over as a manual run, which may.
+            self._start_dialogue_align()
+            return
+        if background:
+            if error == MODELS_MISSING:
+                self._dialign_models_missing = True
+                text = ("精确对话轴需要先下载识别模型（约 2.5 GB）："
+                        "请用「时间轴 → 精确对话轴（按台词对齐）…」开始一次")
+            else:
+                text = "精确对话轴（后台）失败：" + error
+            self.statusBar().showMessage(text, 10000)
             return
         text = "精确对话轴失败：" + error
         self.statusBar().showMessage(text)
         self._help_message("dialogue-align", QMessageBox.warning, "精确对话轴", text)
 
     def _dialogue_finished(self, context, result):
-        from .dialogue_alignment import records_from_json
+        from .dialogue_alignment import load_aligner, records_from_json
         if not self._finish_dialogue_align(context):
             return
         try:
             records = records_from_json(result)
         except (ValueError, TypeError) as exc:
-            self._dialogue_failed(None, str(exc))
+            self._show_dialogue_failure(str(exc), background=context["background"])
             return
-        self.wave.set_dialogue_records(records)
+        self.wave.set_dialogue_records(records, load_aligner(*self._dialogue_cache_args()))
         self.wave_panel.recalibrate_dialogue_padding()
-        self._show_dialogue_results()
+        if context["background"]:
+            aligned = sum(bool(edges) for edges, _ in self._dialogue_group_edges())
+            self.statusBar().showMessage(f"精确对话轴已完成：{aligned} 句按台词给建议", 8000)
+        else:
+            self._show_dialogue_results()
+
+    def _realign_dialogue_episode(self):
+        from .dialogue_alignment import realign_all
+        aligner = self.wave.dialogue_aligner
+        if aligner is not None and realign_all(self.session.doc, self.wave.dialogue_records, aligner,
+                                            follow_user=self.wave.dialogue_follow_user):
+            self.wave.dialogue_dirty = True
+
+    def _dialogue_group_edges(self):
+        from .dialogue_alignment import prefetch, valid_edges
+
+        self._realign_dialogue_episode()
+        doc, records = self.session.doc, self.wave.dialogue_records
+        if self.wave.dialogue_aligner is None:
+            prefetch(doc, records)
+        for group in doc.groups:
+            if group.kind == "dialogue" and "hidden" not in group.flags:
+                yield valid_edges(doc, group, records)
 
     def _show_dialogue_results(self):
-        from .dialogue_alignment import valid_edges
         from .views.dialign_result import DialogueAlignResultDialog
         if not self.session:
             return
-        aligned = fallback = disagree = stale = 0
-        for group in self.session.doc.groups:
-            if group.kind != "dialogue" or "hidden" in group.flags:
-                continue
-            edges, changed = valid_edges(self.session.doc, group, self.wave.dialogue_records)
+        aligned = fallback = disagree = stale = realigned = 0
+        for edges, changed in self._dialogue_group_edges():
             aligned += bool(edges)
             fallback += not bool(edges)
             disagree += any("disagree" in e.flags for e in edges)
             stale += changed
+            realigned += any("realigned" in e.flags for e in edges)
         self.wave_panel.sync_hint_padding()
         if self._dialign_results is None:
             self._dialign_results = DialogueAlignResultDialog(self)
             self._dialign_results.applyRequested.connect(self._apply_dialogue_episode)
-        self._dialign_results.set_report(aligned, fallback, disagree, stale,
-            self.wave.dialogue_padding, self.wave_panel.dialogue_padding_source)
+        self._dialign_results.set_report(aligned, fallback, disagree,
+            stale if self.wave.dialogue_aligner is None else 0,
+            self.wave.dialogue_padding, self.wave_panel.dialogue_padding_source, realigned=realigned)
         self._dialign_results.show()
         self._dialign_results.raise_()
 
@@ -4803,13 +5502,16 @@ class MainWindow(QMainWindow):
         if not self.session:
             return
         session = self.session
+        self._realign_dialogue_episode()
         self.wave_panel.sync_hint_padding()
+        limit = self.wave.flicker_limit()
         dialog = DialogueAlignApplyDialog(session.doc, self.wave.dialogue_records,
-                                          self.wave.keyframes, self.wave.dialogue_padding, self)
+                                          self.wave.dialogue_keyframes, self.wave.dialogue_padding, self,
+                                          flicker_limit_ms=limit)
         try:
             if dialog.exec() == QDialog.DialogCode.Accepted and self.session is session:
                 session.editor.set_group_times(dialog.checked_changes(),
-                    label="精确对话轴（整集）", source="adopted", avoid_new_overlap=True)
+                    label="精确对话轴（整集）", source="adopted", avoid_new_overlap=True, flicker_limit_ms=limit)
         finally:
             dialog.deleteLater()
 
@@ -4817,7 +5519,8 @@ class MainWindow(QMainWindow):
         from subkit.kalign import available
         from subkit.kalign.request import build_song_request
         from subkit.core.songs import song_span
-        if not available()[0] or self._kalign_context is not None or self._dialign_context is not None or self._listening_context is not None or self.tapper.active:
+        if (not available()[0] or self._kalign_context is not None or self._foreground_dialogue_active()
+                or self._listening_context is not None or self.tapper.active):
             return
         options = self._auto_options()
         doc = self.session.doc
@@ -4834,6 +5537,7 @@ class MainWindow(QMainWindow):
             request, meta = build_song_request(doc, self.current_gid, video=ep.video,
                 audio_track=(getattr(ep, "data", {}).get("media") or {}).get("audio_track"),
                 cache_dir=self.project.cache_dir, options=options)
+            self._yield_background_dialogue()
             context = {"session": self.session, "scope": scope, "options": options, "meta": meta}
             self._kalign_context = context
             runner = self._kalign_runner = self.kalign_runner_factory(self)
@@ -5051,11 +5755,29 @@ class MainWindow(QMainWindow):
         group = next((g for g in doc.groups if g.id == self.current_gid), None) if doc else None
         both = disabled_reason(doc, group, self.project.languages if self.project else {})
         song = "" if group is not None and group.kind == "song" else "（不是歌曲）"
+        selected = self._selected_song_gids()
+        span = song_span(doc, self.current_gid) if not song else []
+        scopes = {"line": "", "selected": "" if len(selected) >= 2 else "（请在列表选中至少两句歌曲）",
+                  "song": "" if span else "（这一句不属于整首歌）"}
         for kind, reason in (("redistribute", both), ("align_times", both), ("fade", song)):
+            self.wave_panel.set_scope_reasons(kind, {key: reason or why for key, why in scopes.items()})
+        gids = {"line": [self.current_gid], "selected": selected, "song": span}
+        for kind, off, nothing in (("source_tags_off", True, "（没有原字幕特效）"),
+                                   ("source_tags_on", False, "（没有关掉的原字幕特效）")):
             self.wave_panel.set_scope_reasons(kind, {
-                "line": reason,
-                "selected": reason or ("" if len(self._selected_song_gids()) >= 2 else "（请在列表选中至少两句歌曲）"),
-                "song": reason or ("" if song_span(doc, self.current_gid) else "（这一句不属于整首歌）")})
+                key: song or why or ("" if self._k_source_tag_mids(gids[key], off) else nothing)
+                for key, why in scopes.items()})
+
+    def _k_source_tag_mids(self, gids, off):
+        """Lyric lines of these song groups whose source-subtitle effects the switch would turn off (or back on)."""
+        from subkit.core.render_origin import SOURCE_TAGS_OFF, has_source_tags
+
+        doc = self.session.doc
+        wanted = set(gids)
+        groups = [g for g in doc.groups if g.id in wanted and g.kind == "song"]
+        return [m.id for g in groups for m in doc.members_of(g)
+                if m.role != "comment" and m.source_kind != "Comment" and has_source_tags(m)
+                and bool(m.extra.get(SOURCE_TAGS_OFF)) != off]
 
     def _k_scope_gids(self, kind, scope):
         """The song groups a lyric command applies to, or None when that menu entry is disabled."""
@@ -5096,6 +5818,18 @@ class MainWindow(QMainWindow):
             what = "恢复原字幕的淡入淡出" if fade is None else f"淡入 {fade[0]} 毫秒、淡出 {fade[1]} 毫秒"
             self.statusBar().showMessage(f"{what}：{changed[0]} 行（Ctrl+Z 撤销）" if changed and changed[0]
                                          else "淡入淡出没有变化")
+
+    def _k_source_tags(self, scope, off):
+        kind = "source_tags_off" if off else "source_tags_on"
+        gids = self._k_scope_gids(kind, scope)
+        if gids is None:
+            return
+        mids = self._k_source_tag_mids(gids, off)
+        changed = []
+        if self._edit(lambda: changed.append(self.session.editor.set_source_tags_off(mids, off))):
+            what = "不用原字幕特效" if off else "恢复原字幕特效"
+            self.statusBar().showMessage(f"{what}：{changed[0]} 行（Ctrl+Z 撤销）" if changed and changed[0]
+                                         else "原字幕特效没有变化")
 
     def _k_redistribute(self, scope):
         gids = self._k_scope_gids("redistribute", scope)
@@ -5175,6 +5909,10 @@ class MainWindow(QMainWindow):
             return
         if name.startswith("fade:"):
             self._k_fade(name.split(":", 1)[1])
+            return
+        if name.startswith(("source_tags_off:", "source_tags_on:")):
+            kind, scope = name.split(":", 1)
+            self._k_source_tags(scope, kind == "source_tags_off")
             return
         if name.startswith("auto:"):
             self._start_auto_karaoke(name.split(":", 1)[1])
@@ -5488,7 +6226,7 @@ class MainWindow(QMainWindow):
             self.player.message(f"格式已改：{what}（Ctrl+Z 撤销）", 1200)
 
     def _on_transform(self, changes: dict) -> None:
-        if self.session and self._edit(lambda: self.session.editor.set_overrides(changes, "自由变换")):
+        if self.session and self._edit(lambda: self.session.editor.set_overrides(changes, "自由变换", manual=True)):
             self.player.message("自由变换已应用（Ctrl+Z 撤销）")
 
     def _on_group_format(self, mid: str, change: dict) -> None:
@@ -5548,16 +6286,117 @@ class MainWindow(QMainWindow):
                     self.editor.position.show_anchor(index.anchor(ref[0]))
                 finally:
                     index.close()
+                scrolling = [effect for i, _m in candidates
+                             if is_scroll_effect(effect := self.watch.ass.events[i].effect)]
+                self.editor.position.show_scroll(scrolling[0] if scrolling else None, len(scrolling))
         except Exception as exc:
             self.statusBar().showMessage(f"位置读取失败：{exc}", 8000)
 
     def _update_position_actions(self) -> None:
-        selected = bool(self.session and self.table.selected_gids())
+        gids = self.table.selected_gids() if self.session else []
+        mids = self._effect_lines(gids)
         for name, action in self.position_actions.items():
-            reason = ("先打开一集" if not self.session else "先选中字幕组" if not selected else
-                      "先等待字幕预览更新" if name not in ("top", "bottom", "alt") and
+            reason = ("先打开一集" if not self.session else "先选中字幕组" if not gids else
+                      "先等待字幕预览更新" if name in ("left", "right", "restore") and
                       (self.watch.ass is None or self._position_dirty) else "")
+            if not reason and name == "scroll_off" and not any(
+                    is_scroll_effect(self.session.doc.members[mid].effect) for mid in mids):
+                reason = "选中的组没有滚动特效"
+            elif not reason and name == "effect_restore" and not any(self._effect_changed(mid) for mid in mids):
+                reason = "特效栏和原字幕一样"
             set_action_reason(action, reason)
+
+    def _effect_lines(self, gids, *, scope: str = "group") -> list[str]:
+        """The lines 滚动特效 actions change: every line of the groups, or (position bar 「只这一行」) the bar's line."""
+        if not self.session:
+            return []
+        doc = self.session.doc
+        if scope == "line":
+            mid = self.editor.position_member()
+            return [mid] if mid in doc.members else []
+        mids = []
+        for gid in gids:
+            try:
+                mids.extend(mid for mid in doc.group(gid).members if mid in doc.members)
+            except KeyError:
+                continue
+        return mids
+
+    def _effect_changed(self, mid: str) -> bool:
+        """The line's Effect field is no longer its source line's own (set in DuoSub or rewritten otherwise)."""
+        m = self.session.doc.members[mid]
+        original = source_effect(m, self.session.episode.sources)
+        return original is not None and ((m.effect or "") != original or bool(m.extra.get(EFFECT_OWN)))
+
+    def _effect_action(self, action: str, gids: list[str], *, scope: str = "group") -> None:
+        """位置 ▸ 去掉滚动特效 / 特效栏… / 恢复原字幕的特效栏 (also the position bar's 「滚动特效 ▾」)."""
+        if action == "effect":
+            self._effect_dialog(self.current_gid if self.current_gid in gids else gids[0])
+            return
+        doc = self.session.doc
+        mids = self._effect_lines(gids, scope=scope)
+        if action == "scroll_off":
+            changes = {mid: "" for mid in mids if is_scroll_effect(doc.members[mid].effect)}
+            self._apply_effects(changes, "去掉滚动特效", "没有滚动特效的行")
+        else:
+            self._apply_effects({mid: None for mid in mids}, "恢复原字幕的特效栏", "特效栏和原字幕一样")
+
+    def _apply_effects(self, changes: dict, label: str, nothing: str) -> None:
+        changed = []
+        if self._edit(lambda: changed.append(self.session.editor.set_effects(changes, label))):
+            text = f"{label}：{changed[0]} 行（Ctrl+Z 撤销）" if changed and changed[0] else f"{label}：{nothing}"
+            self.statusBar().showMessage(text, 6000)
+            if self.watch_mode:
+                self.player.message(text, 3000)
+
+    def _effect_dialog(self, gid: str) -> None:
+        from .views.effect_dialog import EffectDialog, EffectRow
+
+        doc, sources = self.session.doc, self.session.episode.sources
+        try:
+            group = doc.group(gid)
+        except KeyError:
+            return
+        exported: dict[str, str] = {}            # as preview and export write it (a source's field rescaled)
+        if self.watch.ass is not None and not self._position_dirty:
+            for event, owner in zip(self.watch.ass.events, self.watch.owners):
+                if owner.get("kind") == "base" and owner.get("member") in group.members:
+                    exported.setdefault(owner["member"], event.effect or "")
+        canvas = tuple(self.watch.ass.playres if self.watch.ass is not None else self.session.template.playres)
+        rows = []
+        for mid in group.members:
+            m = doc.members.get(mid)
+            if m is None or m.role == "comment":
+                continue
+            text = visible_map(m)[0].text.replace("\n", " ")
+            src = sources.get(source_id(m) or "")
+            src_canvas = tuple(src.playres) if src is not None and src.playres else canvas
+            rows.append(EffectRow(mid, f"{lane_label(m.lane, self.project.languages)}：{text[:14]}"
+                                       + ("…" if len(text) > 14 else ""),
+                                  exported.get(mid, m.effect or ""), source_effect(m, sources),
+                                  f"{src_canvas[0]}×{src_canvas[1]}" if src_canvas != canvas else ""))
+        if not rows:
+            return
+        dialog = EffectDialog(rows, f"{canvas[0]}×{canvas[1]}", self)
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            changes = dialog.changes
+        finally:
+            dialog.deleteLater()
+        restoring = changes and all(value is None for value in changes.values())
+        self._apply_effects(changes, "恢复原字幕的特效栏" if restoring else "特效栏", "没有变化")
+
+    def _scroll_hint(self, mids) -> None:
+        """Position on a scrolling line does nothing (the renderer moves a Banner / Scroll line itself): say so."""
+        doc = self.session.doc
+        lines = sum(1 for mid in mids if mid in doc.members and is_scroll_effect(doc.members[mid].effect))
+        if lines:
+            text = (("这一行" if lines == 1 else f"其中 {lines} 行")
+                    + "有滚动特效，位置和对齐点不起作用：先「去掉滚动特效」（位置栏「滚动特效 ▾」或「字幕 → 位置」）")
+            self.statusBar().showMessage(text, 8000)
+            if self.watch_mode:
+                self.player.message(text, 4000)
 
     def _position_status(self, label: str, count: int, skipped: int = 0) -> None:
         text = f"{label}：{count} 组（Ctrl+Z 撤销）"
@@ -5568,12 +6407,11 @@ class MainWindow(QMainWindow):
             self.player.message(text, 3000)
 
     def _apply_position(self, changes: dict, label: str) -> None:
-        changes = {mid: change for mid, change in changes.items() if change}
-        if not changes:
-            return
-        count = len({self.session.doc.members[mid].group for mid in changes})
-        self.session.editor.set_overrides(changes, label)
-        self._position_status(label, count)
+        affected = self.session.editor.set_overrides(changes, label, manual=True)
+        if affected:
+            count = len({self.session.doc.members[mid].group for mid in affected})
+            self._position_status(label, count)
+            self._scroll_hint(affected)
 
     def _position_xy(self, x: Optional[float], y: Optional[float]) -> None:
         def apply():
@@ -5598,17 +6436,24 @@ class MainWindow(QMainWindow):
     def _position_action(self, action: str, gids: list[str], *, scope: str = "group") -> None:
         if not self.session or not gids:
             return
+        if action in ("scroll_off", "effect", "effect_restore"):
+            self._effect_action(action, gids, scope=scope)
+            return
         def apply():
             if action in ("top", "bottom", "alt"):
                 styles = {**MergeSettings().styles, **(self.session.episode.settings().get("merge", {}).get("styles") or {})}
                 if action == "alt":
                     missing = [styles[k] for k in ("translation/alt", "original/alt") if self.session.template.style(styles[k]) is None]
                     if missing:
-                        self.statusBar().showMessage(f"样式模板里没有「{'」「'.join(missing)}」：先在「样式模板」里加上第二人样式", 8000)
+                        text = f"样式模板里没有「{'」「'.join(missing)}」：先在「样式模板」里加上第二人样式"
+                        self.statusBar().showMessage(text, 8000)
+                        if self.watch_mode:
+                            self.player.message(text, 4000)
                         return
-                result = self.session.editor.set_vertical(gids, action, styles=styles)
+                result = self.session.editor.set_vertical(gids, action, styles=styles, manual=True)
                 self._position_status({"top": "移到顶部", "bottom": "移到底部", "alt": "底部第二人"}[action], len(result.gids),
                                       len({skip.group for skip in result.skipped}))
+                self._scroll_hint(result.members)
                 return
             targets = self._position_targets(gids)
             if not targets:
@@ -5624,21 +6469,41 @@ class MainWindow(QMainWindow):
         self._edit(apply)
 
     def _on_move(self, changes: dict) -> None:
-        if not self.session:
-            return
-        self._edit(lambda: self.session.editor.set_overrides(changes, "移动位置"))
-        self.player.message("位置已改（Ctrl+Z 撤销）")
+        def apply():
+            affected = self.session.editor.set_overrides(changes, "移动位置", manual=True)
+            if affected:
+                self.player.message("位置已改（Ctrl+Z 撤销）")
+                self._scroll_hint(affected)
+        self._edit(apply)
 
-    def _watch_inline_lane(self, lane: str) -> None:
+    def _watch_target_gid(self) -> Optional[str]:
+        """F10 / F11: the subtitle clicked last, else the only group on screen, else the current group."""
         self._flush_group_selection()
         if not self.session:
-            return
-        doc = self.session.doc
+            return None
         gid = self.watch.selected
         if not gid:
             shown = {self.watch.owners[i].get("group") for i in self.watch.active()
                      if self.watch.owners[i].get("kind") == "base"}
             gid = next(iter(shown)) if len(shown) == 1 else self.current_gid
+        return gid
+
+    def _watch_position(self, action: str) -> None:
+        """F10 / F11 waveform toolbar 「位置」: a position-bar preset on the whole group X / Z would edit."""
+        gid = self._watch_target_gid()
+        if not gid:
+            self.player.message("先点一下要改的字幕")
+            return
+        if action in ("left", "right", "restore") and (self.watch.ass is None or self._position_dirty):
+            self.player.message("先等待字幕预览更新")
+            return
+        self._position_action(action, [gid])
+
+    def _watch_inline_lane(self, lane: str) -> None:
+        gid = self._watch_target_gid()
+        if not self.session:
+            return
+        doc = self.session.doc
         group = next((g for g in doc.groups if g.id == gid), None)
         if group is None:
             return
@@ -5670,6 +6535,7 @@ class MainWindow(QMainWindow):
 
     def _inline_edit(self, mid: str, rect, pixel_size: int) -> None:
         """Double click on the video: edit the group's lines in place (hotkeys in InlineTextEditor)."""
+        pending, self._pending_split_cursor = self._pending_split_cursor, None
         if not self.session or mid not in self.session.doc.members:
             return
         from subkit.core.display import DisplayRules
@@ -5693,7 +6559,10 @@ class MainWindow(QMainWindow):
         ed.destroyed.connect(lambda *_: setattr(self, "_inline", None) if self._inline is ed else None)
         ed.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self._inline = ed
+        ed.set_split_key(self._split_key_text())
         ed.show_now()
+        if pending is not None and pending[0] == mid:
+            ed.place_cursor(pending[1])
 
     def _regenerate(self, mid: str, a: int, b: int, include_confirmed: bool) -> None:
         """Run the reading analysis again for visible [a, b) of a member (one undo step)."""
@@ -5776,6 +6645,13 @@ class MainWindow(QMainWindow):
         gid = self.current_gid or next((g.id for g in self.session.doc.groups if g.kind == "dialogue"), None)
         if gid:
             self.select_group(gid, seek=False, keep_view=gid == self.current_gid)
+        elif self.session.doc.groups:
+            self.select_group(self.session.doc.groups[0].id, seek=False, restore=True)
+        else:
+            self.editor.set_group(self.session.doc, None, None, None)
+            self.source.show_group(None)
+            self.wave.current_gid = None
+            self.watch.set_selected(None)
         self.wave.update()
         self._update_counts()
 
@@ -5838,7 +6714,7 @@ class MainWindow(QMainWindow):
             self.session.request_preview()
 
     def _apply_language_labels(self) -> None:
-        languages = self.project.languages
+        languages = self.project.languages if self.project else DEFAULT_LANGUAGES
         japanese = has_japanese(languages)
         for action in (self.act_brackets, self.act_hide_period):
             set_action_reason(action, "" if japanese else JAPANESE_ONLY)
@@ -6011,17 +6887,17 @@ class MainWindow(QMainWindow):
             self.session.request_preview()
 
     def _apply_rules(self) -> None:
-        from subkit.core.display import DisplayRules, PunctuationRules
+        from subkit.core.display import DisplayRules
 
-        if self.project is None:
-            return
-        rules = DisplayRules.from_settings(self.project.settings())
+        project = self.project
+        rules = DisplayRules.from_settings(project.settings() if project else {})
         self._refresh_punctuation_profiles()
         self.editor.set_rules(rules)
-        if self.people.project is self.project:
+        if project is not None and self.people.project is project:
             self.people.refresh()
+        languages = project.languages if project else DEFAULT_LANGUAGES
         for lane, menu in self.merge_lane_menus.items():
-            menu.setTitle(lane_label(lane, self.project.languages))
+            menu.setTitle(lane_label(lane, languages))
         for pair, action in self.merge_actions.items():
             action.blockSignals(True)
             action.setChecked(pair in rules.merge_lines)
@@ -6032,7 +6908,8 @@ class MainWindow(QMainWindow):
         for action, checked in [*((a, k == rules.direction) for k, a in self.zh_script_actions.items()),
                                 (self.act_traditional_phrases, rules.zh_traditional_phrases),
                                 *((a, rules.zh_scope[k]) for k, a in self.zh_scope_actions.items()),
-                                *((a, k == rules.zh_traditional_variant) for k, a in self.traditional_actions.items())]:
+                                *((a, k == rules.zh_traditional_variant) for k, a in self.traditional_actions.items()),
+                                *((a, k == rules.zh_traditional_from) for k, a in self.traditional_from_actions.items())]:
             action.blockSignals(True)
             action.setChecked(checked)
             action.blockSignals(False)
@@ -6080,6 +6957,15 @@ class MainWindow(QMainWindow):
         self._tablet_window.activateWindow()
 
     def closeEvent(self, e) -> None:  # noqa: N802
+        # Opening or closing a project can enter a nested event loop while the session is closing.
+        if self._opening_project:
+            e.ignore()
+            return
+        if self._render_check_job is not None:
+            self._render_check_close_pending = True
+            self._cancel_render_check()
+            e.ignore()
+            return
         if self._export_job is not None:
             self._export_job.cancel()
             if not self._export_job.finished.wait(2.0):
@@ -6111,6 +6997,10 @@ class MainWindow(QMainWindow):
             if self._episode_job.mode == "merge" and self.session:
                 self.session.dirty = False
             self._episode_progress.hide()
+        if self._terms_dialog is not None and not self._terms_dialog.close():
+            self._closing = False
+            e.ignore()
+            return
         if not self.close_session():
             self._closing = False
             e.ignore()
@@ -6120,6 +7010,8 @@ class MainWindow(QMainWindow):
             e.ignore()
             return
         self._closing = True
+        if self._render_check_results is not None:
+            self._render_check_results.close()
         if getattr(self, "tablet", None) is not None:
             self.tablet.stop()
         if self.watch_mode:
@@ -6131,6 +7023,9 @@ class MainWindow(QMainWindow):
         self.settings.setValue("state", self.saveState())
         self.player.shutdown()
         QApplication.instance().removeEventFilter(self)
+        lock, self._project_lock = self._project_lock, None
+        if lock is not None:
+            lock.release()
         super().closeEvent(e)
 
 

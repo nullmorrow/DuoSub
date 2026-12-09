@@ -3,6 +3,7 @@
 Vertical placement is computed from measured style metrics (line height and
 the ink top of a tall reference glyph), so every line of a style gets its ruby
 at exactly the same height, independent of which glyphs the line contains.
+The gap is measured between the outlines of the kanji and the reading.
 
 Ruby follows what is done to its base characters: size (\\fs) and scaling (\\fscx \\fscy) are measured; rotation
 (\\frz \\frx \\fry) and shear (\\fax \\fay) are copied with the base line's rotation origin (\\org, or its anchor);
@@ -464,14 +465,20 @@ class RubyGenerator:
                     restored.append(part)
             items = restored
             base_top = tops[min(line_no, len(tops) - 1)]
-            target_bottom = base_top - self.gap
+            # The gap is between the outlines, as in vertical text: the kanji's outline and the reading's own
+            # (the line's widest under these readings, so one line keeps one height).
+            clear = self.gap + r_out + max((self._base_edge(ev.text, it.key.start, st_base) for it in items), default=0.0)
+            target_bottom = base_top - clear
             if j.level and j.below_style in self._metrics:
                 lh_b, top_b, bottom_b = self._metrics[j.below_style]
-                target_bottom -= (bottom_b - top_b) + self.gap  # lift above the lower band's ink
+                below = self.doc.style(j.below_style)
+                below_out = below.outline if below else 0.0
+                # lift above the lower band's ink and its outline (that band cleared the kanji the same way)
+                target_bottom -= (bottom_b - top_b) + self.gap + 2 * below_out
             for it in items:
                 p: RubyPiece = it.key
                 r, rx, ry = ratio.get(id(p), (1.0, 1.0, 1.0))
-                tb = (box_top + ink_top[id(p)] - self.gap) if id(p) in ink_top else target_bottom
+                tb = (box_top + ink_top[id(p)] - clear) if id(p) in ink_top else target_bottom
                 y = tb + (lh_r - r_ink_bottom) * r * ry
                 rb = ruby_ink[id(p)]
                 # The layout centres the reading's ink (its width is ink width) at it.x, but \an2 centres the
@@ -595,6 +602,25 @@ class RubyGenerator:
         v = (an - 1) // 3          # 0 bottom, 1 middle, 2 top
         y = top + n_lines * lh if v == 0 else top + n_lines * lh / 2.0 if v == 1 else top
         return x, y
+
+    def _base_edge(self, text: str, vis: int, base: Optional[Style]) -> float:
+        """Vertical outline of the base characters at visible character ``vis``: the line's \\bord / \\ybord in
+        effect there, else the style's (or the style a \\r switched to)."""
+        style, edge, n = base, None, 0
+        for tok in tokenize(text):
+            if tok.kind == "tags":
+                for t in tok.tags:
+                    if t.name == "r":
+                        style, edge = (self.doc.style(t.arg) if t.arg else None) or base, None
+                    elif t.name in ("bord", "ybord"):
+                        v = t.num()
+                        if v is not None and math.isfinite(v):
+                            edge = max(0.0, v)
+            elif tok.kind in ("text", "hardspace", "softbreak"):
+                n += len(tok.raw) if tok.kind == "text" else 1
+                if n > vis:
+                    break
+        return edge if edge is not None else (style.outline if style else 0.0)
 
     @staticmethod
     def _follow(text: str, vis: int) -> tuple[str, bool, set[str]]:

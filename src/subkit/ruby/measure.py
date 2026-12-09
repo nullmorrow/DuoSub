@@ -162,6 +162,16 @@ class LineRequest:
     x: float           # anchor x the line is laid out against
 
 
+@dataclass(frozen=True)
+class InkRequest:
+    style: str
+    text: str
+    an: int
+    available: int
+    height: float
+    origin: tuple[float, float] | None = None
+
+
 class Measurer:
     def __init__(self, doc: AssDocument, *, ffmpeg: str = "ffmpeg", cache_path: Optional[Path] = None,
                  wrap_style: int = 0, raster_scale: int = 1, runner: Optional[KillableRun] = None, renderer=None) -> None:
@@ -315,6 +325,86 @@ class Measurer:
             bs = self._get(key) or []
             out.append(bs[0] if bs else None)
         return out
+
+    def ink_boxes(self, requests: Sequence[InkRequest]) -> list[Optional[Box]]:
+        """Measure whole-line ink around a recentered anchor, retaining its alignment and wrap width."""
+        keys = []
+        pending = {}
+        for request in requests:
+            # Even extents keep the recentered origin on the same script pixel across all batches.
+            width = 2 * max(64, self.playres_x, (request.available + 31) // 2)
+            height = 2 ** max(6, math.ceil(math.log2(max(1, request.height))))
+            key = self._key(request.style, f"I2:{self.playres_y}:{self.doc.info('LayoutResX')}:{self.doc.info('LayoutResY')}:"
+                            f"{request.an}:{request.available}:{request.origin}:{request.text}", 1, 0)
+            keys.append(key)
+            if self._get(key) is None:
+                pending[key] = (request, width, height)
+        while pending:
+            sizes = {}
+            for key, (request, width, height) in pending.items():
+                sizes.setdefault((width, height), []).append((key, request))
+            pending = {}
+            for (width, height), items in sizes.items():
+                # Bound raw pipe output; pack multiple subtitle probes into each frame.
+                count = max(1, (64 * 1024**2) // (width * height))
+                for offset in range(0, len(items), count):
+                    self.runner.check_cancelled()
+                    self._ink_batch(items[offset:offset + count], width, height, pending)
+        return [(self._get(key) or [None])[0] for key in keys]
+
+    def _ink_batch(self, items, width, height, retry):
+        rows = min(len(items), max(1, 2160 // height))
+        frame_h = height * rows
+        frame_count = math.ceil(len(items) / rows)
+        x = width // 2
+        events = []
+        for i, (_key, request) in enumerate(items):
+            frame, row = divmod(i, rows)
+            # Translate an explicit origin along with the anchor. Its coordinates in the
+            # request are relative to the anchor, including when the move ends elsewhere.
+            y = row * height + height // 2
+            origin = ""
+            if request.origin is not None:
+                ox, oy = request.origin
+                origin = rf"\org({x + ox:g},{y + oy:g})"
+            margin = width - request.available
+            events.append(
+                f"Dialogue: 0,{_t(frame)},{_t(frame + 1)},{request.style},,"
+                rf"{margin // 2},{margin - margin // 2},0,,{{\an{request.an}\pos({x},{y}){origin}"
+                r"\bord0\shad0\blur0\be0\1c&HFFFFFF&\alpha&H00&}" + request.text
+            )
+        styles = "\n".join(style.to_line(self.doc.style_format) for style in self.doc.styles)
+        layout_x = round(width * int(self.doc.info("LayoutResX") or self.playres_x) / self.playres_x)
+        layout_y = round(frame_h * int(self.doc.info("LayoutResY") or self.playres_y) / self.playres_y)
+        content = (
+            f"[Script Info]\nScriptType: v4.00+\nWrapStyle: {self.wrap_style}\n"
+            f"PlayResX: {width}\nPlayResY: {frame_h}\n"
+            f"LayoutResX: {layout_x}\nLayoutResY: {layout_y}\n\n"
+            f"[V4+ Styles]\nFormat: {', '.join(self.doc.style_format)}\n{styles}\n\n"
+            "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            + "\n".join(events) + "\n"
+        )
+        frames = self._render_ffmpeg(content, width, frame_h, frame_count)
+        self.renders += 1
+        for i, (key, request) in enumerate(items):
+            frame, row = divmod(i, rows)
+            band = frames[frame, row * height:(row + 1) * height]
+            boxes = _segment(band, 0, merge_all=True, probe_y=height // 2)
+            if boxes:
+                box, = boxes
+                clipped_x = box.x0 <= 0 or box.x1 >= width
+                clipped_y = box.y0 <= -height // 2 or box.y1 >= height // 2
+                if clipped_x or clipped_y:
+                    retry[key] = (request, width * (2 if clipped_x else 1), height * (2 if clipped_y else 1))
+                    continue
+                box.x0 -= x
+                box.x1 -= x
+            self._mem[key] = boxes
+            if self._db is not None:
+                self._db.execute("INSERT OR REPLACE INTO probe VALUES (?,?)",
+                                 (key, json.dumps([[b.x0, b.x1, b.y0, b.y1] for b in boxes])))
+        if self._db is not None:
+            self._db.commit()
 
     def _span_text(self, style: str, text: str, start: int, end: int) -> Optional[str]:
         """A single-line span with its inherited font state, without paint tags."""

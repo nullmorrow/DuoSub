@@ -1026,7 +1026,9 @@ class PeoplePanel(QDockWidget):
         form = ch.names.get(target) if ch is not None else None
         if form is not None and form.compose():
             return form.compose()
-        return rules.convert(name) if ch is not None and ch.name_form(lang) is not None else name
+        if ch is None or ch.name_form(lang) is None:
+            return name
+        return rules.convert(name, rules.keeps_text(name, get_language(lang).code))
 
     def _enable_actions(self, *_args):
         self.import_button.setEnabled(bool(self.book))

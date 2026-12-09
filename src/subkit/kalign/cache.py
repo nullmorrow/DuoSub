@@ -52,6 +52,13 @@ def cache_directory(root, video, audio_index, clip, *, recorded=None):
     return directory
 
 
+def dialogue_cache_complete(directory) -> bool:
+    """Check that every whole-episode dialogue cache file exists."""
+    directory = Path(directory)
+    return all((directory / name).is_file() for name in (
+        "dialogue.json", "rms.npy", "activity.npy", "mms.json", "mms.npy", "kana.json", "kana.npy"))
+
+
 def atomic_write(path, writer):
     """Stage on the destination volume, then replace; incomplete files aren't cache entries.
 

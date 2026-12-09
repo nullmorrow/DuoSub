@@ -7,7 +7,7 @@ import gc
 import weakref
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -70,7 +70,13 @@ class HintUI(ku.KaraokeUI):
                 self.wave._hint_cache.clear()
                 self.wave._refresh_hints()
                 self.assertEqual(self.wave.suggested_times(), expected)
-                self.assertTrue(self.window.wave_panel.btn_adopt_time.isEnabled())
+                self.assertFalse(self.wave.has_dialogue_alignment)
+                self.assertIsNone(self.wave.suggestion_confidence())
+                self.assertEqual(waveform._suggestion_appearance(None),
+                                 (Qt.PenStyle.SolidLine, ("建议开始", "建议结束")))
+                panel = self.window.wave_panel
+                self.assertTrue(panel.btn_adopt_time.isEnabled())
+                self.assertIn("；建议来源：按人声能量</span>", panel.legend.text())
                 labels.clear()
                 with patch.object(waveform, "QPainter", RecordingPainter):
                     self.wave.grab()
@@ -117,6 +123,165 @@ class HintUI(ku.KaraokeUI):
             self.assertEqual(hints["end"], [])
             self.assertEqual(self.wave.suggested_times(), (630, None))
             self.assertEqual(detector.call_count, 1)
+
+    def test_energy_suggestions_close_short_gaps_and_recompute_when_fps_changes(self):
+        member = self.dialogue()
+        member.start, member.end = 1100, 2020
+        group = self.doc.group(member.group)
+        following = self.neighbour("following", 2040, 3500)
+        self.wave.lead_in_ms = self.wave.lead_out_ms = 0
+        curve = np.zeros(500, np.float32)
+        curve[120:200] = .5
+        self.wave._features.snap_activity = curve
+        self.wave._hint_cache.clear()
+
+        self.wave.fps_provider = Mock(return_value=None)
+        with patch.object(waveform, "suggest_group_times", wraps=waveform.suggest_group_times) as suggest:
+            hints = self.wave._compute_group_hints(group)
+            self.assertEqual(hints["suggested"], (1200, 2040))
+            self.assertEqual(hints["end"], [2000])  # The observed edge remains at the end of the speech.
+            self.wave.fps_provider.assert_called_once_with()
+
+            following.start = 2080
+            self.assertEqual(self.wave._compute_group_hints(group)["suggested"], (1200, 2080))
+            self.assertIs(self.wave._compute_group_hints(group), hints)
+            self.assertEqual(suggest.call_count, 2)
+
+            self.wave.fps_provider.return_value = 25.0
+            self.assertEqual(self.wave.flicker_limit(), 80.0)
+            self.assertEqual(self.wave._compute_group_hints(group)["suggested"], (1200, 2000))
+            self.assertEqual(suggest.call_count, 3)
+            self.assertEqual(suggest.call_args.kwargs["flicker_limit_ms"], 80.0)
+
+    def test_stable_energy_suggestion_displays_the_adopted_speech_edge(self):
+        m = self.dialogue()
+        self.neighbour("previous", 2000, 3000)
+        m.start, m.end = 3500, 5500
+        self.wave.lead_in_ms, self.wave.lead_out_ms = 400, 160
+        curve = np.zeros(800, np.float32)
+        curve[270:520], curve[370], curve[345] = .5, .2, .1
+        self.wave._features.snap_activity = curve
+        self.wave._hint_cache.clear()
+        hints = self.wave._compute_group_hints(self.doc.group(m.group))
+        self.assertEqual(hints["suggested"], (3000, 5360))
+        self.assertEqual((hints["start"], hints["end"]), ([3450], [5200]))
+
+    def test_collapsed_alignment_uses_cached_energy_and_energy_legend(self):
+        from subkit.kalign.dialogue import FUSION_RULE
+        from subkit_app.dialogue_alignment import signature
+        from subkit_app.views.dialign_apply import episode_suggestions
+
+        member = self.dialogue()
+        previous = self.neighbour("previous", 2000, 3000)
+        member.start, member.end = 3500, 5500
+        self.wave.lead_in_ms, self.wave.lead_out_ms = 400, 160
+        self.wave.dialogue_padding = (165, 100)
+        curve = np.zeros(800, np.float32)
+        curve[270:520], curve[370], curve[345] = .5, .2, .1
+        self.wave._features.snap_activity = curve
+        group = self.doc.group(member.group)
+        records = {member.id: dict(mid=member.id, signature=signature(self.doc, member),
+                                  speech_start=2800, speech_end=2900, conf=.9, flags=[], rule=FUSION_RULE)}
+        self.wave.set_dialogue_records(records)
+        hints = self.wave._group_hints(group)
+        self.assertEqual(hints["source"], "energy")
+        self.assertEqual((hints["start"], hints["end"]), ([3450], [5200]))
+        self.assertEqual(self.wave.suggested_times(), (3000, 5360))
+        self.assertIs(self.wave._group_hints(group), hints)
+        panel = self.window.wave_panel
+        confidence = self.wave.suggestion_confidence()
+        self.assertEqual(confidence.tier, "low")
+        self.assertEqual(waveform._suggestion_appearance(confidence),
+                         (Qt.PenStyle.DotLine, ("建议开始 · 低", "建议结束 · 低")))
+        self.assertIn("建议来源：按人声能量；置信：低（没有按台词对齐，按人声能量估计、"
+                      "开始往前扩了 500 毫秒）</span>", panel.legend.text())
+        self.assertIn("提前 400 毫秒、结束后 160 毫秒", panel.legend.text())
+        self.assertTrue(panel.btn_adopt_time.isEnabled())
+        self.assertEqual(episode_suggestions(self.doc, records, [], self.wave.dialogue_padding,
+                                             flicker_limit_ms=self.wave.flicker_limit()), ([], 0))
+
+        # The +40 ms previous-row clamp no longer collapses the span; closing then makes it touch that row.
+        # (A collapsed span stays collapsed: closing never revives it.)
+        previous.end = 2959
+        self.wave._refresh_hints()
+        self.assertEqual(self.wave._group_hints(group)["source"], "aligned")
+        self.assertEqual(self.wave.suggested_times(), (2959, 3000))
+        self.assertIn("建议来源：按台词对齐", panel.legend.text())
+        self.assertIn("提前 165 毫秒、结束后 100 毫秒", panel.legend.text())
+
+    def test_aligned_confidence_refreshes_on_selection_and_hint_changes(self):
+        from subkit.kalign.dialogue import FUSION_RULE
+        from subkit_app.dialogue_alignment import signature
+
+        member = self.dialogue()
+        following = self.neighbour("following", 5000, 6000, "dialogue")
+        records = {m.id: dict(mid=m.id, signature=signature(self.doc, m),
+                              speech_start=start, speech_end=end, conf=.9, flags=[], rule=FUSION_RULE)
+                   for m, start, end in ((member, 1470, 4100), (following, 5370, 6350))}
+        self.wave.set_dialogue_records(records)
+        legend = self.window.wave_panel.legend
+
+        self.assertEqual(self.wave.suggested_times(), (1200, 4100))
+        confidence = self.wave.suggestion_confidence()
+        self.assertEqual(confidence.tier, "high")
+        self.assertEqual(waveform._suggestion_appearance(confidence),
+                         (Qt.PenStyle.SolidLine, ("建议开始 · 高", "建议结束 · 高")))
+        self.assertIn("建议来源：按台词对齐；置信：高（两种识别一致，建议没有往外扩超过 200 毫秒）</span>",
+                      legend.text())
+
+        self.window.select_group(following.group)
+        self.assertEqual(self.wave.suggested_times(), (5100, 6350))
+        confidence = self.wave.suggestion_confidence()
+        self.assertEqual(confidence.tier, "medium")
+        self.assertEqual(waveform._suggestion_appearance(confidence),
+                         (Qt.PenStyle.DashLine, ("建议开始 · 中", "建议结束 · 中")))
+        self.assertIn("建议来源：按台词对齐；置信：中（结束往后扩了 350 毫秒）</span>", legend.text())
+
+        following.end = 6150
+        self.assertEqual(self.wave.suggestion_confidence().tier, "high")
+        self.wave._refresh_hints()
+        self.assertIn("置信：高", legend.text())
+
+        flags = ["widened", "one_model"]
+        records[following.id]["flags"] = flags
+        self.wave._refresh_hints()
+        hint = self.wave._current_dialogue_hint()
+        self.assertEqual(hint["flags"], flags)
+        self.assertIsNot(hint["flags"], flags)
+        self.assertEqual(hint["suggested"], (5100, 6350))
+        self.assertIn("置信：低（只有一种识别找到这句、对齐时加宽了搜索范围）</span>", legend.text())
+
+        self.window.wave_panel.btn_hint_lines.setChecked(False)
+        self.assertTrue(self.wave.has_dialogue_alignment)
+        self.assertIsNone(self.wave.suggested_times())
+        self.assertIsNone(self.wave.suggestion_confidence())
+        self.assertNotIn("置信：", legend.text())
+
+    def test_overlapping_aligned_edges_use_energy_only_outside_own_time(self):
+        from subkit.kalign.dialogue import FUSION_RULE
+        from subkit_app.dialogue_alignment import signature
+
+        member = self.dialogue()
+        member.end = 2000
+        following = self.neighbour("following", 2100, 3100, "dialogue")
+        self.wave.dialogue_padding = (165, 160)
+        energy = self.wave.suggested_times()
+        self.assertIsNotNone(energy)
+        records = {m.id: dict(mid=m.id, signature=signature(self.doc, m),
+                              speech_start=start, speech_end=end, conf=.9, flags=[], rule=FUSION_RULE)
+                   for m, start, end in ((member, 2150, 2300), (following, 2120, 2700))}
+        self.wave.set_dialogue_records(records)
+        panel = self.window.wave_panel
+
+        with self.subTest(own_edge_outside_group=True):
+            self.assertEqual(self.wave.suggested_times(), energy)
+            self.assertIn("建议来源：按人声能量", panel.legend.text())
+
+        with self.subTest(own_edge_outside_group=False):
+            member.end = 2400
+            self.wave._refresh_hints()
+            self.assertEqual(self.wave.suggested_times(), (1985, 2100))  # Close 40 ms to the next group.
+            self.assertIn("建议来源：按台词对齐", panel.legend.text())
 
     def current_hints(self):
         self.wave._nearby_hints()
@@ -213,8 +378,10 @@ class HintUI(ku.KaraokeUI):
         self.window._adopt_timing()
         self.assertEqual(len(self.session.editor.history.done), count)
 
+    # Use the same synthetic run for the initial and post-adoption searches.
+    @patch.object(autotime, "speech_segments", return_value=[(1200, 1900)])
     @patch.object(waveform, "speech_segments", return_value=[(1200, 1900)])
-    def test_nearest_targets_edge_types_six_pixels_and_click_modifiers(self, segments):
+    def test_nearest_targets_edge_types_six_pixels_and_click_modifiers(self, initial_runs, adopted_runs):
         self.dialogue()
         self.window.wave_panel.btn_onset.setChecked(True)
         self.current_hints()
@@ -348,7 +515,9 @@ class HintUI(ku.KaraokeUI):
     def test_one_nearest_pair_and_omitted_edges_do_not_snap(self):
         self.dialogue()
         self.wave._hint_cache.clear()
-        with patch.object(waveform, "speech_segments", return_value=[(800, 1100), (1200, 1900), (3200, 4100), (4400, 4700)]):
+        runs = [(800, 1100), (1200, 1900), (3200, 4100), (4400, 4700)]
+        with patch.object(waveform, "speech_segments", return_value=runs), \
+                patch.object(autotime, "speech_segments", return_value=runs):
             hints = self.current_hints()
         self.assertEqual(hints["start"], [1200])
         self.assertEqual(hints["end"], [4100])

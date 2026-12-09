@@ -16,12 +16,16 @@ from __future__ import annotations
 import copy
 import re
 import time
+import unicodedata
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Callable, Collection, Iterable, Mapping, Optional
 
+from ..ass.text import VisibleText
+from ..flicker import is_flicker_gap
 from ..model.document import Annotation, Comment, Document, Group, Member, Run, Tombstone
 from ..languages import get_language
 from ..model.ids import new_id
+from ..textutil import is_kana
 
 if TYPE_CHECKING:
     from .autotime_doc import AutoTimePlan
@@ -32,6 +36,7 @@ if TYPE_CHECKING:
 SENT_END = get_language("ja").sentence_punctuation
 SPACES = " 　\t"
 AUTO_KARAOKE_MIN_MS = 100  # Clipping below a perceptible beat needs review.
+POSITION_OVERRIDES = ("an", "pos", "move")
 _MISSING = object()
 
 
@@ -91,6 +96,7 @@ class Transaction:
     keeps_text: bool = False          # no member text changes (e.g. dialogue ↔ song): listeners skip reading refresh
     people_changed: bool = False      # character readings are captured in this transaction
     reading_rules_changed: bool = False  # invalidate cached engines on do/undo/redo
+    preserves_times: bool = False     # a document snapshot already contains the exact stored times
     pre_external: list[tuple[Callable[[], Any], Callable[[Any], None], Any]] = field(default_factory=list)
 
     def external(self, get: Callable[[], Any], put: Callable[[Any], None]) -> None:
@@ -173,11 +179,11 @@ class Transaction:
     def capture_post(self) -> None:
         d = self.doc
         # Normalize all touched working times before recording the redo image.
-        for mid in self.pre_members:
+        for mid in (() if self.preserves_times else self.pre_members):
             m = d.members.get(mid)
             if m is not None:
                 m.start, m.end = max(0, m.start), max(0, m.end)
-        for kid in self.pre_karaoke:
+        for kid in (() if self.preserves_times else self.pre_karaoke):
             for beat in d.karaoke.get(kid, {}).get("beats", ()):
                 for edge in ("t0", "t1"):
                     if beat.get(edge) is not None:
@@ -415,6 +421,19 @@ def phrase_breaks(member: Member) -> list[int]:
     return sorted(set(out))
 
 
+def natural_split_point(member: Member) -> Optional[int]:
+    """Prefer the first sentence break, then the first phrase break."""
+    text = "".join(r.text for r in member.runs if r.kind != "tag")
+    cuts = [pos for pos in phrase_breaks(member) if 0 < pos < len(text)]
+    for pos in cuts:
+        previous = pos - 1
+        while previous >= 0 and text[previous].isspace():
+            previous -= 1
+        if previous >= 0 and text[previous] in SENT_END:
+            return pos
+    return cuts[0] if cuts else None
+
+
 def _strip_edges(runs: list[Run]) -> list[Run]:
     """Drop leading/trailing whitespace characters of source runs (they stay in the source, not lost)."""
     runs = [r for r in runs]
@@ -435,6 +454,41 @@ def _strip_edges(runs: list[Run]) -> list[Run]:
     return runs
 
 
+def _split_weights(doc: Document, member: Member, text: str, at: int) -> tuple[int, int]:
+    """Weight each side by its kana readings, falling back to visible character counts."""
+    def count(chars: str) -> int:
+        return sum(not ch.isspace() and unicodedata.category(ch)[0] not in "PZ" for ch in chars)
+
+    weights = [0, 0]
+    if get_language(member.lang).analyzer_id == "ja-cc":
+        from .karaoke import derive
+
+        try:
+            beats = derive(doc, member)
+        except (IndexError, TypeError, ValueError):
+            # Legacy ruby parts may lack valid offsets. Use the visible text in that case.
+            beats = []
+        for beat in beats:
+            weights[beat.a >= at] += (count(beat.base_text) if "no_reading" in beat.flags
+                                      else sum(is_kana(ch) for ch in beat.sung))
+    return weights[0] or count(text[:at]) or 1, weights[1] or count(text[at:]) or 1
+
+
+def _split_time_sources(original: Member, head: Member, tail: Member, confirmed: bool) -> None:
+    """Keep each outer edge's provenance without marking either new edge."""
+    extra = original.extra
+    sources = extra.get("time_src") or {}
+    has_sources = "time_src" in extra
+    manual = extra.get("time_manual")
+    legacy_manual = confirmed or (not has_sources and manual)
+    for member, edge in ((head, "start"), (tail, "end")):
+        source = sources.get(edge, "manual" if legacy_manual else None)
+        if source is not None or has_sources or manual:
+            member.extra["time_src"] = {edge: source} if source is not None else {}
+        if "time_manual" in extra:
+            member.extra["time_manual"] = manual
+
+
 # ------------------------------------------------------------------ editor facade
 class Editor:
     """All user-facing edits of one document.  ``sources`` maps source ids to Source objects
@@ -452,6 +506,54 @@ class Editor:
             character_book.set_sources(sources)
         self.reading_engine_factory = reading_engine_factory
         self.pinyin_words_factory = pinyin_words_factory
+
+    def restore_document(self, other: Document, label: str = "从备份还原") -> bool:
+        """Replace the document in place, preserving the history's revision clock."""
+        from .backups import same_document_content
+
+        doc = self.doc
+        if doc.episode != other.episode:
+            raise ValueError("备份与当前文档的集号对不上")
+        if same_document_content(doc, other):
+            return False
+
+        target = copy.deepcopy(other)
+        mappings = (("members", Transaction.member), ("comments", Transaction.comment),
+                    ("annotations", Transaction.annotation), ("karaoke", Transaction.track))
+
+        def read_extra_and_order():
+            return doc.extra, [tuple(getattr(doc, name)) for name, _ in mappings]
+
+        def write_extra_and_order(state):
+            doc.extra, orders = state
+            for (name, _), keys in zip(mappings, orders, strict=True):
+                values = getattr(doc, name)
+                setattr(doc, name, {key: values[key] for key in keys})
+
+        def apply(tx: Transaction) -> bool:
+            # Readings are part of the snapshot. The session must not regenerate them.
+            tx.keeps_text = True
+            tx.reading_rules_changed |= doc.rules != target.rules
+            tx.preserves_times = True
+            tx.order()
+            for group in target.groups:
+                tx.group(group.id)
+            tx.tombstones()
+            tx.rules()
+            tx.external(read_extra_and_order, write_extra_and_order)
+            for name, remember in mappings:
+                replacement = getattr(target, name)
+                for key in getattr(doc, name).keys() | replacement.keys():
+                    remember(tx, key)
+                setattr(doc, name, replacement)
+            doc.groups = target.groups
+            doc.tombstones = target.tombstones
+            doc.rules = target.rules
+            doc.extra = target.extra
+            doc.structure_changed()
+            return True
+
+        return self.history.run(label, apply)
 
     # -------------------------------------------------------------- speakers
     def same_label_candidates(self, mid: str, *, whole_group: bool = True,
@@ -868,83 +970,151 @@ class Editor:
         return g.id
 
     def split(self, gid: str, *, jp_at: Optional[int] = None, cn_member_index: Optional[int] = None,
-              cn_at: Optional[int] = None) -> Optional[str]:
-        """Split a group in two.  Original text is cut at visible position ``jp_at``; translation
-        members are distributed (first ``cn_member_index`` members stay) or one member's text is
-        cut at ``cn_at`` (an explicit user decision; times are split proportionally)."""
+              cn_at: Optional[int] = None, translations: Optional[str] = None) -> Optional[str]:
+        """Split at a visible offset, optionally keeping single-line translations on both sides."""
         from .textformat import spans_for
 
+        if translations not in (None, "copy") or (translations == "copy" and cn_member_index is not None):
+            raise ValueError("无效的译文拆分方式")
+
         g = self.doc.group(gid)
+        jp = self.lane_member(g, "original")
+        cn = [m for m in self.doc.members_of(g) if m.lane == "translation"]
+        explicit_cn = cn[0] if cn_at is not None and cn else None
+        confirmed = g.state == "confirmed"
+        no_split = "光标在句首或句尾，没有可拆的地方"
+        if jp is None and cn_at is None:
+            raise ValueError(no_split)
+
+        jp_left, jp_right = [], []
+        if jp is not None and jp_at is not None:
+            jp_left, jp_right = split_runs(jp.runs, jp_at)
+            raw_cut = sum(len(run.text) for run in jp_left)
+            jp_left, jp_right = self._norm(jp_left), self._norm(jp_right)
+        if cn_at is None and cn_member_index is None and not all(
+            VisibleText("".join(run.text for run in part)).text.strip() for part in (jp_left, jp_right)
+        ):
+            raise ValueError(no_split)
+
+        move_cn, copy_cn = [], []
+        if translations == "copy" and g.kind == "dialogue" and jp_right:
+            by_language: dict[str, list[Member]] = {}
+            for member in cn:
+                if member.role != "comment":
+                    by_language.setdefault(member.lang, []).append(member)
+            for members in by_language.values():
+                first, *rest = members
+                if rest:
+                    move_cn.extend(m for m in rest if m is not explicit_cn)
+                elif first is not explicit_cn:
+                    copy_cn.append(first)
+        elif cn_member_index is not None and explicit_cn is None:
+            move_cn = cn[cn_member_index:]
+
+        cn_cut = None
+        if explicit_cn is not None:
+            vis = max(1, sum(len(run.text) for run in explicit_cn.runs if run.kind != "tag"))
+            cn_cut = explicit_cn.start + int((explicit_cn.end - explicit_cn.start) * cn_at / vis)
+
+        if jp_right:
+            start, end = jp.start, jp.end
+            duration = end - start
+            if duration < 2:
+                raise ValueError("这一组太短，没法拆成两段")
+            cut = cn_cut if cn_cut is not None else min((m.start for m in move_cn), default=end)
+            proportional = not start < cut < end
+            if copy_cn or proportional:
+                visible = VisibleText(jp.text)
+                at = sum(ch.raw_start < raw_cut for ch in visible.chars)
+                w_left, w_right = _split_weights(self.doc, jp, visible.text, at)
+                keep_head = w_left >= w_right
+            if proportional:
+                minimum = min(200, duration // 2)
+                cut = start + round(duration * w_left / (w_left + w_right))
+                cut = max(start + minimum, min(cut, end - minimum))
 
         def apply(tx: Transaction) -> str:
             order = tx.order()
             ga = tx.group(g.id)
             gb = Group(new_id("g_"), ga.kind, [], [], "auto", {"by": "user", "op": "split"})
             tx.pre_groups.setdefault(gb.id, _MISSING)
-            cn = [self.doc.members[m] for m in ga.members if self.doc.members[m].lane == "translation"]
-            jp = self.lane_member(ga, "original")
-            move_cn: list[str] = []
-            if cn_at is not None and cn:
-                mm = tx.member(cn[0].id)
+            tail_cn, head_copies = {}, {}
+            if explicit_cn is not None:
+                mm = tx.member(explicit_cn.id)
                 left, right = split_runs(mm.runs, cn_at)
-                vis = max(1, len("".join(r.text for r in mm.runs if r.kind != "tag")))
-                t_cut = mm.start + int((mm.end - mm.start) * cn_at / vis)
-                nb = Member(new_id("m_"), gb.id, mm.lang, mm.lane, mm.role, t_cut, mm.end, layer=mm.layer,
+                nb = Member(new_id("m_"), gb.id, mm.lang, mm.lane, mm.role, cn_cut, mm.end, layer=mm.layer,
                             style=mm.style, margins=list(mm.margins), runs=_strip_edges(right),
                             overrides=copy.deepcopy(mm.overrides))
                 nb.format = spans_for(nb, mm.format)
-                mm.runs, mm.end = _strip_edges(left), t_cut
+                mm.runs, mm.end = _strip_edges(left), cn_cut
                 mm.format = spans_for(mm, mm.format)
+                _split_time_sources(mm, mm, nb, confirmed)
                 mm.rev += 1
                 tx.add_member(nb)
-                move_cn = [nb.id]
-                gb.members.append(nb.id)
-            elif cn_member_index is not None:
-                move_cn = [m.id for m in cn[cn_member_index:]]
-            if jp is not None and jp_at is not None:
+                tail_cn[mm.id] = nb.id
+            if copy_cn:
+                from .duplicate import copy_member
+                from .karaoke import KIndex
+
+                annotations = list(self.doc.annotations.values())
+                index = KIndex(self.doc)
+                for member in copy_cn:
+                    original = tx.member(member.id)
+                    copied = copy_member(tx, original, gb.id if keep_head else ga.id,
+                                         annotations=annotations, index=index)
+                    head, tail = (original, copied) if keep_head else (copied, original)
+                    if not keep_head:
+                        head_copies[original.id] = copied.id
+                        original.group = gb.id
+                    original.rev += 1
+                    head.start = original.start if original.start < cut else start
+                    tail.end = original.end if original.end > cut else end
+                    head.end = tail.start = cut
+                    _split_time_sources(original, head, tail, confirmed)
+                    tail_cn[original.id] = tail.id
+            if move_cn:
+                moved = {m.id for m in move_cn}
+                ga.members = [mid for mid in ga.members if mid not in moved]
+                for member in move_cn:
+                    tx.member(member.id).group = gb.id
+                    tail_cn[member.id] = member.id
+            ga.members = [head_copies.get(mid, mid) for mid in ga.members]
+            gb.members = [tail_cn[m.id] for m in cn if m.id in tail_cn]
+
+            nj_first = None
+            if jp_right:
                 mj = tx.member(jp.id)
-                left, right = split_runs(mj.runs, jp_at)
-                left, right = self._norm(left), self._norm(right)
-                if right:
-                    t_cut = mj.end
-                    if move_cn:
-                        t_cut = min(self.doc.members[x].start for x in move_cn)
-                    nj = Member(new_id("m_"), gb.id, mj.lang, mj.lane, mj.role, t_cut, mj.end, layer=mj.layer,
-                                style=mj.style, speaker=copy.deepcopy(mj.speaker), runs=right,
-                                overrides=copy.deepcopy(mj.overrides))
-                    nj.format = spans_for(nj, mj.format)
-                    tx.add_member(nj)
-                    gb.members.append(nj.id)
-                    mj.runs = left
-                    mj.format = spans_for(mj, mj.format)
-                    mj.end = max(mj.start, t_cut)
-                    mj.rev += 1
-                    ids_b = {ident for ident, *_ in nj.identities() if ident is not None}
-                    for a in list(self.doc.annotations.values()):
-                        if a.member == mj.id and _anchor_ids(a) <= ids_b:
-                            tx.annotation(a.id).member = nj.id
-            if jp is not None and jp_at is not None and gb.members:
+                nj = Member(new_id("m_"), gb.id, mj.lang, mj.lane, mj.role, cut, end, layer=mj.layer,
+                            style=mj.style, speaker=copy.deepcopy(mj.speaker), runs=jp_right,
+                            overrides=copy.deepcopy(mj.overrides))
+                nj.format = spans_for(nj, mj.format)
+                tx.add_member(nj)
+                gb.members.append(nj.id)
+                mj.runs, mj.end = jp_left, cut
+                mj.format = spans_for(mj, mj.format)
+                _split_time_sources(mj, mj, nj, confirmed)
+                mj.rev += 1
+                ids_b = {ident for ident, *_ in nj.identities() if ident is not None}
+                for a in list(self.doc.annotations.values()):
+                    if a.member == mj.id and _anchor_ids(a) <= ids_b:
+                        tx.annotation(a.id).member = nj.id
+                nj_first = _first_key(nj.runs)
+            if nj_first is not None or head_copies:
                 from ..model.validate import comment_key
-                nj_first = next((_first_key(self.doc.members[x].runs) for x in gb.members
-                                 if self.doc.members[x].lane == "original"), None)
-                if nj_first is not None:
-                    for cid in list(ga.comments):
-                        ck = comment_key(self.doc.comments[cid])
-                        if ck is not None and ck[0] == nj_first[0] and ck >= nj_first:
-                            com = tx.comment(cid)
-                            ga.comments.remove(cid)
-                            com.group = gb.id
-                            com.position = {}
-                            gb.comments.append(cid)
-            for mid in move_cn:
-                if mid in ga.members:
-                    ga.members.remove(mid)
-                    tx.member(mid).group = gb.id
-                    if mid not in gb.members:
-                        gb.members.insert(0, mid)
-            gb.members.sort(key=lambda mid: 0 if self.doc.members[mid].lane == "translation" else 1)
-            for mid in gb.members:
-                self.doc.members[mid].group = gb.id
+
+                for cid in list(ga.comments):
+                    comment = self.doc.comments[cid]
+                    ck = comment_key(comment)
+                    if nj_first is not None and ck is not None and ck[0] == nj_first[0] and ck >= nj_first:
+                        com = tx.comment(cid)
+                        ga.comments.remove(cid)
+                        com.group = gb.id
+                        com.position = {}
+                        gb.comments.append(cid)
+                    else:
+                        for key in ("before", "after"):
+                            if comment.position.get(key) in head_copies:
+                                tx.comment(cid).position[key] = head_copies[comment.position[key]]
             idx = next(i for i, x in enumerate(order) if x.id == ga.id)
             order.insert(idx + 1, gb)
             ga.state = "auto"
@@ -1071,16 +1241,17 @@ class Editor:
     def visible_text(self, mid: str) -> str:
         return "".join(r.text for r in self.doc.members[mid].runs if r.kind != "tag")
 
-    def replace_editor_text(self, mid: str, text: str) -> bool:
+    def replace_editor_text(self, mid: str, text: str, *, manual: bool = False) -> bool:
         """Commit text-box input, including editable hidden glosses, in one transaction."""
         from .editor_text import editing_text, split_private_marks
 
         if editing_text(self.doc.members[mid]) == text:
             return False
         ordinary, marks = split_private_marks(text)
-        return self.replace_text(mid, ordinary, _gloss_marks=marks)
+        return self.replace_text(mid, ordinary, manual=manual, _gloss_marks=marks)
 
     def replace_text(self, mid: str, new_text: str, *, span: Optional[tuple[int, int]] = None,
+                     manual: bool = False,
                      _gloss_marks: Optional[list[tuple[int, str]]] = None,
                      _history_label: str = "编辑文字") -> bool:
         """Replace a member's visible text with ``new_text`` as ONE undoable edit.  Unchanged
@@ -1115,11 +1286,19 @@ class Editor:
                     return j1 + (pos - i1) * (j2 - j1) // (i2 - i1)
             return len(new_text)
 
+        def position_tags(text: str) -> list[tuple[str, str]]:
+            from ..ass.state import POSITION
+            from ..ass.text import tokenize
+
+            return [(tag.name, tag.arg) for token in tokenize(text) if token.kind == "tags"
+                    for tag in token.tags if tag.name in POSITION]
+
         def apply(tx: Transaction) -> None:
             from .editor_text import is_private_run
             from .render_origin import run_source, source_id
 
             mm = tx.member(mid)
+            old_tags = position_tags(mm.text) if manual else []
             sid = source_id(mm)
             origin = next((r for r in mm.runs if run_source(mm, r) == sid), None) if sid else None
             if _gloss_marks is not None:
@@ -1177,6 +1356,8 @@ class Editor:
                     while right and right[0].kind == "tag" and not is_private_run(right[0]):
                         left.append(right.pop(0))
                     mm.runs = left + tags + right
+            if manual and position_tags(mm.text) != old_tags:
+                mm.extra["pos_src"] = "manual"
             mm.rev += 1
             self._drop_detached(tx, mm)
 
@@ -1880,7 +2061,7 @@ class Editor:
         sources = member.extra.setdefault("time_src", {})
         for edge in changed:
             sources[edge] = source
-        if source in ("manual", "adopted"):
+        if source in ("manual", "adopted", "tool"):
             member.extra["time_manual"] = True
 
     def shift_group(self, gid: str, delta: int) -> None:
@@ -2742,7 +2923,7 @@ class Editor:
         per group), ``translation`` or ``original`` (only that lane).  If the new start passes the end (or the new
         end passes the start), the line keeps its duration and moves there instead of collapsing.
         """
-        if source not in ("manual", "adopted", "autotime"):
+        if source not in ("manual", "adopted", "autotime", "tool"):
             raise ValueError("unknown timing source")
 
         def apply(tx: Transaction) -> None:
@@ -2775,17 +2956,38 @@ class Editor:
         return set_time(self, gid, start, end, target=target, shift_beats=shift_beats)
 
     def set_group_times(self, changes: Iterable[tuple[str, Optional[int], Optional[int]]], *,
-                        label: str, source: str = "adopted", avoid_new_overlap: bool = False) -> None:
+                        label: str, source: str = "adopted", avoid_new_overlap: bool = False,
+                        flicker_limit_ms: float | None = None) -> None:
         """Apply reviewed group edges in one undo step, using normal timing semantics.
 
         ``avoid_new_overlap``: chronologically adjacent visible dialogue/song groups that did not overlap before do
-        not overlap afterwards (see :meth:`_without_new_overlaps`)."""
+        not overlap afterwards (see :meth:`_without_new_overlaps`). With this guard enabled,
+        ``flicker_limit_ms`` also closes short displayed gaps and preserves unrequested member edges."""
         changes = [(gid, start, end) for gid, start, end in changes
                    if start is not None or end is not None]
-        if source not in ("manual", "adopted", "autotime"):
+        if source not in ("manual", "adopted", "autotime", "tool"):
             raise ValueError("unknown timing source")
-        if avoid_new_overlap:
-            changes = self._without_new_overlaps(changes)
+        while avoid_new_overlap and changes:
+            guarded = self._without_new_overlaps(changes, flicker_limit_ms=flicker_limit_ms)
+            if flicker_limit_ms is None:
+                changes = guarded
+                break
+            # A one-sided edit that crosses any member's other edge would move
+            # both edges in set_group_time. Drop that request and recompute its neighbours.
+            crossed = set()
+            for gid, start, end in guarded:
+                if start is not None and end is not None:
+                    continue
+                edge = "start" if start is not None else "end"
+                value = max(0, int(start if start is not None else end))
+                if any((value >= m.end if edge == "start" else value <= m.start)
+                       for m in self.doc.members_of(self.doc.group(gid)) if m.role != "comment"):
+                    crossed.add((gid, edge))
+            if not crossed:
+                changes = guarded
+                break
+            changes = [(gid, None if (gid, "start") in crossed else start,
+                        None if (gid, "end") in crossed else end) for gid, start, end in changes]
         if not changes:
             return
 
@@ -2793,6 +2995,39 @@ class Editor:
             for gid, start, end in changes:
                 self.set_group_time(gid, start=start, end=end, source=source, transaction=tx)
         self.history.run(label, apply)
+
+    def relabel_time_source(self, edges: Iterable[tuple[str, str]], source: str, *,
+                            label: str = "改时间来源") -> int:
+        """Record where group edges came from without moving them, in one undo step.
+
+        ``edges``: (gid, "start" | "end") pairs.  Every line holding the group's start (or end) gets ``source``;
+        e.g. times a script once wrote as hand timing become ``tool``.  Returns how many line edges changed."""
+        edges = list(dict.fromkeys(edges))
+        if source not in ("manual", "adopted", "autotime", "tool"):
+            raise ValueError("unknown timing source")
+        if any(edge not in ("start", "end") for _gid, edge in edges):
+            raise ValueError("edge must be start or end")
+        targets = []
+        for gid, edge in edges:
+            group = self.doc.group(gid)
+            extreme = self.doc.group_time(group)[0 if edge == "start" else 1]
+            targets.extend((m.id, edge) for m in self.doc.members_of(group)
+                           if m.role != "comment" and getattr(m, edge) == extreme
+                           and (m.extra.get("time_src") or {}).get(edge) != source)
+        if not targets:
+            return 0
+
+        def apply(tx: Transaction) -> None:
+            tx.keeps_text = True
+            for mid, edge in targets:
+                mm = tx.member(mid)
+                if "time_src" not in mm.extra and mm.extra.get("time_manual"):
+                    mm.extra["time_src"] = {"start": "manual", "end": "manual"}
+                mm.extra.setdefault("time_src", {})[edge] = source
+                if source in ("manual", "adopted", "tool"):
+                    mm.extra["time_manual"] = True
+        self.history.run(label, apply)
+        return len(targets)
 
     def unify_lane_times(self, lane: str, *, include_protected: bool = False) -> dict:
         """Dialogue takes the timing of one subtitle file (统一两种语言的时间 / batch 「按…字幕的时间」).
@@ -2939,8 +3174,74 @@ class Editor:
                     overridden = True
                     seen[fad(own)] += 1
                 else:
-                    seen[fad("".join(r.text for r in m.runs if r.kind == "tag"))] += 1
+                    from .render_origin import rendered_runs
+
+                    seen[fad("".join(r.text for r in rendered_runs(m) if r.kind == "tag"))] += 1
         return (seen.most_common(1)[0][0] if seen else None), overridden
+
+    def set_source_tags_off(self, mids: Iterable[str], off: bool) -> int:
+        """Leave out (``off``) or render again the tags the source subtitle carried in these lines — a fansub's
+        glow, its \\k timing, \\fad, \\pos … — in preview and export.  The source runs are never changed, so
+        switching back renders them as before; position, fade and style then come from the style, the line's own
+        settings and DuoSub's karaoke.  Only lines with source tags change.  Returns how many; one undo step."""
+        from .render_origin import SOURCE_TAGS_OFF, has_source_tags
+
+        changed = [mid for mid in dict.fromkeys(mids) if mid in self.doc.members
+                   and bool(self.doc.members[mid].extra.get(SOURCE_TAGS_OFF)) != bool(off)
+                   and (not off or has_source_tags(self.doc.members[mid]))]
+        if not changed:
+            return 0
+
+        def apply(tx: Transaction) -> int:
+            tx.keeps_text = True
+            for mid in changed:
+                mm = tx.member(mid)
+                if off:
+                    mm.extra[SOURCE_TAGS_OFF] = True
+                else:
+                    mm.extra.pop(SOURCE_TAGS_OFF, None)
+                mm.rev += 1
+            return len(changed)
+
+        return self.history.run("不用原字幕特效" if off else "恢复原字幕特效", apply)
+
+    def set_effects(self, changes: Mapping[str, Optional[str]], label: str = "特效栏") -> int:
+        """Set lines' Effect field (scrolling: Banner;… / Scroll up;…), as preview and export write it — for the
+        episode's canvas, never rescaled from the source's.  None goes back to the source line's own field (rescaled
+        on export again); typed lines have none to go back to.  The source subtitle never changes.  Returns how many
+        lines changed; one undo step."""
+        from .render_origin import EFFECT_OWN, source_effect
+
+        plan: dict[str, tuple[str, bool]] = {}
+        for mid, effect in changes.items():
+            m = self.doc.members.get(mid)
+            if m is None:
+                continue
+            if effect is None:
+                original = source_effect(m, self.sources)
+                if original is None:
+                    continue
+                new, own = original, False
+            else:
+                new, own = effect.strip(), True
+            if (m.effect or "") != new or bool(m.extra.get(EFFECT_OWN)) != own:
+                plan[mid] = (new, own)
+        if not plan:
+            return 0
+
+        def apply(tx: Transaction) -> int:
+            tx.keeps_text = True
+            for mid, (new, own) in plan.items():
+                mm = tx.member(mid)
+                mm.effect = new
+                if own:
+                    mm.extra[EFFECT_OWN] = True
+                else:
+                    mm.extra.pop(EFFECT_OWN, None)
+                mm.rev += 1
+            return len(plan)
+
+        return self.history.run(label, apply)
 
     def set_song_fade(self, gids: Iterable[str], fade: Optional[tuple[int, int]]) -> int:
         """Line fade of every lyric line in the song groups: ``(in, out)`` milliseconds written as a line tag
@@ -2980,11 +3281,14 @@ class Editor:
         return self.history.run("淡入淡出", apply)
 
     def _without_new_overlaps(self, changes: list[tuple[str, Optional[int], Optional[int]]],
-                              gap: int = 40) -> list[tuple[str, Optional[int], Optional[int]]]:
+                              gap: int = 40, *, flicker_limit_ms: float | None = None
+                              ) -> list[tuple[str, Optional[int], Optional[int]]]:
         """Trim changed edges so that neighbours which did not overlap keep not overlapping (existing overlaps stay).
 
         The changed edge gives way, keeping ``gap`` ms when there is room (touching otherwise); when both the earlier
-        end and the later start changed, the earlier end gives way.  An edge that cannot give way is dropped."""
+        end and the later start changed, the earlier end gives way. An edge that cannot give way is dropped.
+        With ``flicker_limit_ms``, then close short displayed gaps, preferring a requested end over a requested start.
+        """
         order = sorted((g for g in self.doc.groups if g.members and "hidden" not in g.flags
                         and g.kind in ("dialogue", "song")), key=self.doc.group_time)
         before = {g.id: self.doc.group_time(g) for g in order}
@@ -3006,11 +3310,67 @@ class Editor:
             if a1 > b0 and b.id in want and want[b.id][0] is not None:
                 limit = a1 + gap if a1 + gap < b1 else a1
                 want[b.id][0] = limit if limit < b1 else None
+        if flicker_limit_ms is not None:
+            for a, b in zip(order, order[1:]):
+                change_end = a.id in want and want[a.id][1] is not None
+                change_start = b.id in want and want[b.id][0] is not None
+                if not (change_end or change_start):
+                    continue
+                (a0, a1), (b0, b1) = now(a.id), now(b.id)
+                if is_flicker_gap(a1, b0, flicker_limit_ms):
+                    if change_end and b0 > a0:
+                        want[a.id][1] = b0
+                    elif not change_end and change_start and a1 < b1:
+                        want[b.id][0] = a1
         return [(gid, *want[gid]) for gid, _s, _e in changes if any(v is not None for v in want[gid])]
 
     # -------------------------------------------------------------- position / line tags
-    def set_overrides(self, changes: dict[str, dict[str, Any]], label: str = "位置") -> None:
-        """Merge per-member override changes {member id: {key: value or None (= remove)}} in one undo step."""
+    def set_member_styles(self, changes: Mapping[str, tuple[Optional[str], Optional[str]]],
+                          label: str = "样式／角色", *, drop_source_style: Collection[str] = ()) -> None:
+        """Set roles, styles and any source-style flag removals in one undo step."""
+        updates = {}
+        for mid, (role, style) in changes.items():
+            member = self.doc.members[mid]
+            target = (member.role if role is None else role, member.style if style is None else style)
+            if target != (member.role, member.style) or mid in drop_source_style:
+                updates[mid] = target
+        if not updates:
+            return
+
+        def apply(tx: Transaction) -> None:
+            tx.keeps_text = True
+            for mid, (role, style) in updates.items():
+                member = tx.member(mid)
+                member.role, member.style = role, style
+                if mid in drop_source_style:
+                    member.extra.pop("source_style", None)
+                member.rev += 1
+
+        self.history.run(label, apply)
+
+    def set_overrides(self, changes: dict[str, dict[str, Any]], label: str = "位置", *,
+                      manual: bool = False) -> list[str]:
+        """Merge overrides (None removes a key) and return the affected member IDs.
+
+        In a manual edit, an empty per-member change confirms its current position.
+        Format-only changes such as a rotation without anchor movement do not mark it.
+        """
+        marks = set()
+        if manual:
+            updates = {}
+            for mid, change in changes.items():
+                member = self.doc.members[mid]
+                position_edit = not change or any(key in change for key in POSITION_OVERRIDES)
+                if position_edit and member.extra.get("pos_src") != "manual":
+                    marks.add(mid)
+                overrides = member.overrides
+                if mid in marks or any(key in overrides if value is None else overrides.get(key) != value
+                                       for key, value in change.items()):
+                    updates[mid] = change
+            if not updates:
+                return []
+            changes = updates
+
         def apply(tx: Transaction) -> None:
             for mid, ch in changes.items():
                 mm = tx.member(mid)
@@ -3019,13 +3379,17 @@ class Editor:
                         mm.overrides.pop(k, None)
                     else:
                         mm.overrides[k] = v
+                if mid in marks:
+                    mm.extra["pos_src"] = "manual"
                 mm.rev += 1
         self.history.run(label, apply)
+        return list(changes)
 
     def set_vertical(self, gids: Iterable[str], where: str = "top", *,
-                     styles: Optional[Mapping[str, str]] = None) -> VerticalResult:
+                     styles: Optional[Mapping[str, str]] = None, manual: bool = False) -> VerticalResult:
         """Use template top/bottom styles, skipping source-positioned/protected members.
 
+        Manual selections also mark eligible members already at the target.
         Returns VerticalResult with changed groups/members and explicit skip reasons.
         """
         from .merge import MergeSettings
@@ -3051,7 +3415,10 @@ class Editor:
                     result.skipped.append(PositionSkip(g.id, m.id, reason))
                     continue
                 style = styles[f"{m.lane}/{role}"]
-                if m.role == role and m.style == style and not any(k in m.overrides for k in ("an", "pos", "move")):
+                mark = manual and m.extra.get("pos_src") != "manual"
+                already_there = (m.role == role and m.style == style
+                                 and not any(key in m.overrides for key in POSITION_OVERRIDES))
+                if already_there and not mark:
                     continue
                 changes.append((m.id, style))
                 result.members.append(m.id)
@@ -3067,8 +3434,10 @@ class Editor:
             for mid, style in changes:
                 m = tx.member(mid)
                 m.role, m.style = role, style
-                for key in ("an", "pos", "move"):
+                for key in POSITION_OVERRIDES:
                     m.overrides.pop(key, None)
+                if manual:
+                    m.extra["pos_src"] = "manual"
                 m.rev += 1
         self.history.run({"top": "移到顶部", "bottom": "移到底部", "alt": "底部第二人"}[where], apply)
         return result

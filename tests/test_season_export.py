@@ -191,7 +191,8 @@ class SeasonExportUI(unittest.TestCase):
         self.assertEqual(d.result(), QDialog.DialogCode.Accepted)
         self.assertEqual([eid for eid, _ in d.chosen()], ["S01E001"])
         self.assertEqual(d.skipped(), [("S01E002", "已存在，按你的选择跳过"), ("S01E003", "还没有合并，跳过")])
-        self.assertEqual(self.settings.value("export/season_suffix"), "cht")
+        self.assertFalse(self.settings.contains("export/season_suffix"))
+        self.assertEqual(Project.open(self.project.root).data["settings"]["release"]["season_suffix"], "cht")
         d2 = self.dialog()
         self.assertEqual((d2.folder.text(), d2.suffix.currentText()), (str(self.out), "cht"))   # remembered
         with patch.object(QMessageBox, "exec", answer("覆盖")):

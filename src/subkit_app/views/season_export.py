@@ -15,6 +15,30 @@ from subkit.core.season_export import SUFFIXES, SeasonItem, check_suffix, plan, 
 from ..help import dialog_buttons
 
 
+def release_pref(project, settings, key, default):
+    """Read the project value or the typed legacy value, using the dialog default when absent."""
+    release = project.data.get("settings", {}).get("release", {})
+    if key in release:
+        return release[key]
+    return settings.value(f"export/{key}", default, type=type(default))
+
+
+def save_release_prefs(project, prefs):
+    """Save confirmed choices once and retain existing release options."""
+    settings = project.data.get("settings", {})
+    release = settings.get("release", {})
+    if all(key in release and release[key] == value for key, value in prefs.items()):
+        return
+    previous = project.data.copy()
+    project.data["settings"] = {**settings, "release": {**release, **prefs}}
+    try:
+        project.save()
+    except (OSError, ValueError):
+        project.data.clear()
+        project.data.update(previous)
+        raise
+
+
 class SeasonExportDialog(QDialog):
     """After Accepted, :meth:`chosen` lists ``(episode id, output path)`` in episode order."""
 
@@ -33,7 +57,7 @@ class SeasonExportDialog(QDialog):
         self._folder_key = f"export/season_folder/{key}"
         videos = [e.video for e in self.entries if e.video is not None]
         folder = settings.value(self._folder_key, "") or (str(videos[0].parent) if videos else "")
-        suffix = settings.value("export/season_suffix", "") or project.languages.get("translation", "zh-Hant")
+        suffix = release_pref(project, settings, "season_suffix", project.languages.get("translation", "zh-Hant"))
         layout = QVBoxLayout(self)
         form = QFormLayout()
         row = QHBoxLayout()
@@ -52,9 +76,9 @@ class SeasonExportDialog(QDialog):
         form.addRow("语言后缀", self.suffix)
         self.form = form
         self.zh_both = QCheckBox("同时导出简体和繁体两份")
-        self.zh_both.setChecked(settings.value("export/zh_both", False, type=bool))
-        self.simplified_suffix = QLineEdit(settings.value("export/season_simplified_suffix", "zh-Hans"))
-        self.traditional_suffix = QLineEdit(settings.value("export/season_traditional_suffix", "zh-Hant"))
+        self.zh_both.setChecked(release_pref(project, settings, "zh_both", False))
+        self.simplified_suffix = QLineEdit(release_pref(project, settings, "season_simplified_suffix", "zh-Hans"))
+        self.traditional_suffix = QLineEdit(release_pref(project, settings, "season_traditional_suffix", "zh-Hant"))
         form.addRow(self.zh_both)
         form.addRow("简体后缀", self.simplified_suffix)
         form.addRow("繁体后缀", self.traditional_suffix)
@@ -68,7 +92,7 @@ class SeasonExportDialog(QDialog):
         cleanup_note.setWordWrap(True)
         layout.addWidget(cleanup_note)
         self.review_packet = QCheckBox("同时导出审议包（发布前给大模型复查）")
-        self.review_packet.setChecked(settings.value("export/season_review", False, type=bool))
+        self.review_packet.setChecked(release_pref(project, settings, "season_review", False))
         self.review_packet.setToolTip("每个实际导出的集另存 Markdown 和 JSONL；沿用单独导出审议包的显示规则，简繁两份 ASS 共用一份包。")
         layout.addWidget(self.review_packet)
         self.review_note = QLabel("审议包放在输出文件夹，按集名和时间另存，不覆盖旧包。每集一份，沿用工程当前显示规则，供模型复查后导回意见。")
@@ -203,12 +227,23 @@ class SeasonExportDialog(QDialog):
             if not self.overwrite and len(existing) == sum(1 for i in self.items if i.target is not None):
                 QMessageBox.information(self, "导出整季发布用 ASS", "所有要导出的集都已存在，跳过后没有要导出的。")
                 return
-        self.settings.setValue("export/season_review", self.review_packet.isChecked())
-        self.settings.setValue("export/zh_both", self.zh_both.isChecked())
-        self.settings.setValue("export/season_simplified_suffix", check_suffix(self.simplified_suffix.text())[0])
-        self.settings.setValue("export/season_traditional_suffix", check_suffix(self.traditional_suffix.text())[0])
+        prefs = {
+            "name_format": release_pref(self.project, self.settings, "name_format", "short"),
+            "season_review": self.review_packet.isChecked(),
+            "zh_both": self.zh_both.isChecked(),
+        }
+        for key, text in (("season_suffix", self.suffix.currentText()),
+                          ("season_simplified_suffix", self.simplified_suffix.text()),
+                          ("season_traditional_suffix", self.traditional_suffix.text())):
+            suffix, error = check_suffix(text)
+            if not error:
+                prefs[key] = suffix
+        try:
+            save_release_prefs(self.project, prefs)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "导出整季发布用 ASS", f"整季导出失败：{exc}")
+            return
         self.settings.setValue(self._folder_key, self.folder.text().strip())
-        self.settings.setValue("export/season_suffix", check_suffix(self.suffix.currentText())[0])
         super().accept()
 
     def chosen(self) -> list[tuple[str, Path] | tuple[str, Path, str]]:

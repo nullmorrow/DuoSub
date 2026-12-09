@@ -8,6 +8,7 @@ into the episode folder (read-only) and never written anywhere else.
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import time
 from dataclasses import dataclass, field
@@ -31,6 +32,36 @@ EPISODE_FILE = "episode.json"
 DOCUMENT_FILE = "document.json"
 FORMAT_PROJECT = "subkit-project"
 FORMAT_EPISODE = "subkit-episode"
+
+_EPISODE_ID = re.compile(r"S([0-9]+)E([0-9]+)", re.IGNORECASE)
+_EPISODE_ARG = re.compile(r"(?:S([0-9]+)E|E?)([0-9]+)", re.IGNORECASE)
+
+
+def episode_key(entry):
+    match = _EPISODE_ID.fullmatch(entry["id"])
+    if match:
+        return int(match[1]), int(match[2])
+    season = entry.get("season", "S01").upper().removeprefix("S")
+    return (int(season) if season.isdecimal() else 1), entry.get("number", 1)
+
+
+def select_episode_entries(project, selector):
+    entries = project.data.get("episodes", [])
+    if selector is None:
+        return sorted(entries, key=lambda entry: (*episode_key(entry), entry["id"]))
+    for entry in entries:
+        if entry["id"].casefold() == selector.casefold():
+            return [entry]
+    match = _EPISODE_ARG.fullmatch(selector)
+    if match:
+        key = int(match[1] or 1), int(match[2])
+        matches = [entry for entry in entries if episode_key(entry) == key]
+        if len(matches) == 1:
+            return matches
+        if matches:
+            raise ValueError(f"集号不唯一：{selector}，请使用完整集号")
+    raise ValueError(f"找不到集：{selector}")
+
 
 DEFAULT_QUICK_COLORS = ("#FFE36E", "#8CD3FF", "#FF9CC2", "#B8F28C")
 
@@ -205,7 +236,8 @@ class Project:
     def template(self) -> AssDocument:
         return AssDocument.load(self.template_path())
 
-    def replace_template(self, styles_text: str, scheme: Optional[dict] = None) -> Path:
+    def replace_template(self, styles_text: str, scheme: Optional[dict] = None, *,
+                         direction_fonts: dict | None = None) -> Path:
         """Switch to new styles as a new template version; the old file stays where it is.  Styles of the old
         template that the new text does not define (the user's own, e.g. a handwriting style) are carried over."""
         new = AssDocument.parse(styles_text)
@@ -233,6 +265,15 @@ class Project:
         version = int(t.get("version", 1)) + 1
         while (self.root / "templates" / tid / f"v{version}.ass").exists():
             version += 1
+        if direction_fonts is not None and direction_fonts != (t.get("direction_fonts") or {}):
+            from .direction_fonts import backup_font_settings
+
+            project_file = self.root.resolve() / PROJECT_FILE
+            backup_font_settings(project_file, project_file.read_bytes())
+            if direction_fonts:
+                t["direction_fonts"] = direction_fonts
+            else:
+                t.pop("direction_fonts", None)
         rel = f"templates/{tid}/v{version}.ass"
         path = self.root / rel
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -242,8 +283,14 @@ class Project:
             t["scheme"] = dict(scheme)
         else:
             t.pop("scheme", None)
+        previous = self.data.copy()
         self.data["template"] = t
-        self.save()
+        try:
+            self.save()
+        except OSError:
+            self.data.clear()
+            self.data.update(previous)
+            raise
         return path
 
     def dict_path(self, key: str) -> Path:
@@ -670,9 +717,9 @@ class Episode:
         path.rename(destination)
         return destination
 
-    def save(self) -> None:
+    def save(self, *, record_coordinates: bool = True) -> None:
         if self.document is not None:
-            if "coordinate_playres" not in self.document.extra:
+            if record_coordinates and "coordinate_playres" not in self.document.extra:
                 self.document.extra["coordinate_playres"] = list(self.effective_playres())
             save_document(self.document, self.dir / DOCUMENT_FILE)
             self.times_changed = False
@@ -684,15 +731,26 @@ class Episode:
         write_json_atomic(self.dir / EPISODE_FILE, self.data)
 
     def backup(self, label: str) -> Path:
-        bdir = self.dir / "journal" / "backups"
-        bdir.mkdir(parents=True, exist_ok=True)
-        dst = bdir / f"document-{time.strftime('%Y%m%d-%H%M%S')}-{label}.json"
-        k = 1
-        while dst.exists():
-            dst = bdir / f"document-{time.strftime('%Y%m%d-%H%M%S')}-{label}-{k}.json"
-            k += 1
+        dst = self._backup_path(label)
         if (self.dir / DOCUMENT_FILE).exists():
             shutil.copy2(self.dir / DOCUMENT_FILE, dst)
+        return dst
+
+    def backup_document(self, doc: Document, label: str) -> Path:
+        """Save an in-memory snapshot independently of the last saved document."""
+        dst = self._backup_path(label)
+        save_document(doc, dst)
+        return dst
+
+    def _backup_path(self, label: str) -> Path:
+        bdir = self.dir / "journal" / "backups"
+        bdir.mkdir(parents=True, exist_ok=True)
+        name = f"document-{time.strftime('%Y%m%d-%H%M%S')}-{label}"
+        dst = bdir / f"{name}.json"
+        k = 1
+        while dst.exists() or dst.is_symlink():
+            dst = bdir / f"{name}-{k}.json"
+            k += 1
         return dst
 
     # ------------------------------------------------------------ export
@@ -709,7 +767,8 @@ class Episode:
                 raise ValueError("中文导出方向必须是 simplified 或 traditional")
             from dataclasses import replace
             display = replace(display, zh_script=zh_direction)
-        fonts, _ = scheme_from_dict(self.project.data.get("template", {}).get("scheme", {}))
+        template = self.project.data.get("template") or {}
+        fonts, _ = scheme_from_dict(template.get("scheme", {}))
         opts = ExportOptions(mode=mode, include_actor=kw.get("include_actor", rel.get("include_actor", True)),
                              include_source_comments=kw.get("include_source_comments", rel.get("include_source_comments", False)),
                              blur=float(kw.get("blur", rel.get("blur", 0.0))),
@@ -723,9 +782,30 @@ class Episode:
                              reference_enabled=bool(kw.get("reference_enabled", False)),
                              reference_path=kw.get("reference_path"),
                              annotation_order=kw.get("annotation_order", "end"))
-        return build_ass(self.document, self.sources, self.project.template(), self.dir, opts,
-                         measure_cache=self.project.cache_dir / "render.sqlite3", video_height=kw.get("video_height"),
-                         character_book=self.project.character_book(), runner=kw.get("runner"))
+        runner = kw.get("runner")
+        if template:
+            styles = self.project.template()
+        else:
+            from ..styles_default import default_styles_ass
+
+            styles = AssDocument.parse(default_styles_ass())
+        ass, report = build_ass(self.document, self.sources, styles, self.dir, opts,
+                                measure_cache=kw.get("measure_cache", self.project.cache_dir / "render.sqlite3"),
+                                video_height=kw.get("video_height"),
+                                character_book=self.project.character_book(), runner=runner)
+        direction_fonts = template.get("direction_fonts") or {}
+        direction = display.direction
+        if direction_fonts and direction == "off":
+            language = get_language(self.project.languages.get("translation", "")).code
+            direction = {"zh-Hans": "simplified", "zh-Hant": "traditional"}.get(language, "off")
+        setting = direction_fonts.get(direction) or {}
+        if setting.get("map"):
+            from .direction_fonts import apply_font_swap
+
+            report.font_swap = apply_font_swap(ass, setting, self.project.root, runner=runner)
+            for font, reason in report.font_swap["missing_fonts"].items():
+                report.warnings.append(f"输出方向换字体：无法检查 {font} 的字形（{reason}）")
+        return ass, report
 
     def write_export(self, ass: AssDocument, out_path: Path) -> Path:
         out_path = Path(out_path)

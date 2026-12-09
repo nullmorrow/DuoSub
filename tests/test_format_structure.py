@@ -206,10 +206,17 @@ class FormatStructure(unittest.TestCase):
                 doc, ed = self.make(("abcdef",))
                 ed.set_format("m0", {"fs": 72}, 1, 4)
                 before = self.snapshot(doc)
+                if cut in (0, 6):
+                    count = len(ed.history.done)
+                    with self.assertRaisesRegex(ValueError, "^光标在句首或句尾，没有可拆的地方$"):
+                        ed.split("g0", jp_at=cut)
+                    self.assertEqual(len(ed.history.done), count)
+                    self.assertEqual(self.snapshot(doc), before)
+                    continue
                 gid = ed.split("g0", jp_at=cut)
                 left = char_props(doc.members["m0"])
                 right = ed.lane_member(doc.group(gid), "original")
-                self.assertEqual(left + (char_props(right) if right else []),
+                self.assertEqual(left + char_props(right),
                                  [None, {"fs": 72}, {"fs": 72}, {"fs": 72}, None, None])
                 self.roundtrip_and_history(doc, ed, before)
 

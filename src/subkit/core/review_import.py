@@ -223,7 +223,7 @@ def match(doc: Document, sources: dict, display_rules: Optional[DisplayRules], i
           decisions: Optional[Mapping[str, dict]] = None) -> Suggestion:
     """Locate without mutating. Old readings can disambiguate repeated targets, never IDs alone."""
     item = _answer(item)
-    rules = copy.copy(display_rules) if display_rules is not None else DisplayRules()
+    rules = (copy.copy(display_rules) if display_rules is not None else DisplayRules()).for_document(doc)
     result = Suggestion(item, "not_found", display_rules=rules)
     record = (decisions or {}).get(item.fingerprint)
     if record is not None:
@@ -346,7 +346,7 @@ def apply(editor: Editor, suggestion: Suggestion, *, new_override: Optional[str]
     if rules.converted_for(m):
         # Accepted text is in the display script; retain the member's stored script.
         language = get_language(m.lang).code
-        if rules.direction == "traditional" and language == "zh-Hans":
+        if rules.direction == "traditional" and rules.stored_script(m) == "zh-Hans":
             from opencc import OpenCC
 
             new = OpenCC("t2s").convert(new)

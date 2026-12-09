@@ -138,6 +138,30 @@ def color(value: str) -> str:
     return "&H" + value.upper().replace("&H", "").replace("&", "")[-6:] + "&"
 
 
+def alpha(value: str) -> str:
+    """Alpha byte of a style colour (&HAABBGGRR); #RRGGBB and 6-digit colours are opaque."""
+    digits = "" if value.startswith("#") else value.upper().replace("&H", "").replace("&", "")
+    return "&H" + (digits[-8:-6] if len(digits) >= 8 else "00") + "&"
+
+
+def fill_alphas(style) -> tuple[str, str]:
+    """\\1a tags for the unsung and sung fill.
+
+    Both stay empty when the two states share one alpha: effect events start
+    with the style's PrimaryColour alpha, and such styles export the same
+    bytes as before alpha was carried.
+    """
+    unsung, sung = alpha(style.get("SecondaryColour")), alpha(style.get("PrimaryColour"))
+    return ("", "") if unsung == sung else ("\\1a" + unsung, "\\1a" + sung)
+
+
+def fills(style) -> tuple[str, str]:
+    """Unsung (SecondaryColour) and sung (PrimaryColour) fill tags, with their alpha when it differs."""
+    unsung_alpha, sung_alpha = fill_alphas(style)
+    return ("\\1c" + color(style.get("SecondaryColour")) + unsung_alpha,
+            "\\1c" + color(style.get("PrimaryColour")) + sung_alpha)
+
+
 def transform(a, z, tags):
     return f"\\t({max(0, int(a))},{max(1, int(z))},{tags})"
 
@@ -160,13 +184,14 @@ def paint(ctx, glyph, start):
 
     Replaying a past beat with t(0,1) leaves one unsung frame in libass.
     Only future beats need transforms; the first started beat is permanent.
+    Colour and alpha change in the same transform.
     """
     origin = rounded_ms(start)
     first = min(a for _, a, _ in glyph.beats)
+    unsung, sung = fills(ctx.style)
     if first <= origin:
-        return "\\1c" + color(ctx.style.get("PrimaryColour"))
-    return ("\\1c" + color(ctx.style.get("SecondaryColour")) +
-            transform(first-origin-1, first-origin, "\\1c" + color(ctx.style.get("PrimaryColour"))))
+        return sung
+    return unsung + transform(first-origin-1, first-origin, sung)
 
 
 def emit_scaled(ctx, events, glyph, start, end, peaks, *, bottom=False):

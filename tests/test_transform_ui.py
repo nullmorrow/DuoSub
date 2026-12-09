@@ -162,6 +162,24 @@ class TransformUI(unittest.TestCase):
             edit.close()
             edit.deleteLater()
 
+    def test_video_subtitle_drag_marks_group_or_only_clicked_line(self):
+        button = Qt.MouseButton.LeftButton
+        for mods in (Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.AltModifier):
+            with self.subTest(mods=mods):
+                start, end = QPointF(125, 120), QPointF(140, 132)
+                with patch.object(self.watch, "_draw_drag"):
+                    self.player.mousePressed.emit(start, button, mods)
+                    self.player.mouseMoved.emit(end, button, mods)
+                    self.player.mouseReleased.emit(end, button, mods)
+                self.assertEqual(self.doc.members[self.cn.id].overrides["pos"], [115, 112])
+                self.assertEqual(self.doc.members[self.cn.id].extra["pos_src"], "manual")
+                self.assertEqual(self.doc.members[self.jp.id].extra.get("pos_src"),
+                                 "manual" if mods == Qt.KeyboardModifier.NoModifier else None)
+                self.assertEqual(self.session.editor.history.undo().label, "移动位置")
+                self.assertEqual({mid: self.doc.members[mid].overrides for mid in self.initial}, self.initial)
+                self.assertTrue(all("pos_src" not in self.doc.members[mid].extra for mid in self.initial))
+                self.assertIsNone(self.session.editor.history.undo())
+
     def test_drag_then_enter_is_one_undo_and_source_unchanged(self):
         texts = (self.cn.text,self.jp.text)
         self.enter()
@@ -170,7 +188,8 @@ class TransformUI(unittest.TestCase):
         self.player.mpv.set.assert_any_call("sub-visibility","no")
         self.key(Qt.Key.Key_Return)
         self.session.editor.set_overrides.assert_called_once_with(
-            {self.cn.id:{"pos":[115,112]},self.jp.id:{"pos":[115,182]}},"自由变换")
+            {self.cn.id:{"pos":[115,112]},self.jp.id:{"pos":[115,182]}},"自由变换", manual=True)
+        self.assertTrue(all(m.extra.get("pos_src") == "manual" for m in (self.cn, self.jp)))
         self.assertEqual((self.cn.text,self.jp.text),texts)
         self.assertEqual(self.session.editor.history.undo().label,"自由变换")
         self.assertEqual({mid: self.doc.members[mid].overrides for mid in self.initial},self.initial)
@@ -194,6 +213,7 @@ class TransformUI(unittest.TestCase):
         self.key(Qt.Key.Key_Enter)
         self.assertEqual(self.cn.overrides["raw"],r"\bord4")
         self.assertEqual(self.cn.overrides["pos"],[100,100])
+        self.assertNotIn("pos_src", self.cn.extra)
         self.session.editor.set_overrides.assert_called_once()
         self.assert_restored()
 
@@ -215,6 +235,7 @@ class TransformUI(unittest.TestCase):
         self.player.mouseReleased.emit(b,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier)
         self.key(Qt.Key.Key_Return)
         self.session.editor.set_overrides.assert_called_once()
+        self.assertEqual(self.cn.extra["pos_src"], "manual")
 
     def test_double_inside_and_empty_click_apply(self):
         for double in (True,False):

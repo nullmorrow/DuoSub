@@ -71,7 +71,7 @@ class ConversionUI(unittest.TestCase):
         self.template = AssDocument.parse(default_styles_ass())
         self.merge = {}
         self.project = SimpleNamespace(data={"id": "convert-ui"}, languages={"translation": "zh-Hans"},
-                                       template=lambda: self.template, cache_dir=self.path,
+                                       template=lambda: self.template, cache_dir=self.path, save=Mock(),
                                        character_book=lambda: CharacterBook.load(self.path / "characters.json"))
         self.episode = SimpleNamespace(id="E01", dir=self.path, document=self.doc, sources={}, video=None,
                                        save=Mock(), settings=lambda: {"merge": self.merge, "release": {}},

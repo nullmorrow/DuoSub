@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ..ass.document import AssDocument, Event, Style
-from ..ass.resample import scale_text
+from ..ass.resample import is_scroll_effect, scale_effect, scale_text
 from ..ass.tags import KARAOKE_TAGS
 from ..ass.text import (insert_at_visible, line_tag, raw_mark_errors, remove_private, remove_tags_named,
                         split_karaoke_overrides, tokenize)
@@ -50,7 +50,8 @@ from . import karaoke as kara
 from .display import (DisplayRules, display_name, display_runs, punctuation_fonts, punctuation_layout,
                       single_line_text, display_text)
 from .readings import anchor_positions, display_annotations, pieces_of, visible_map
-from .render_origin import run_source, source_id
+from .render_origin import (EFFECT_OWN, SOURCE_TAGS_OFF, effect_from_source, rendered_runs, rendered_text,
+                            run_source, source_id)
 from .fades import inherited_fades
 
 POSITION_TAGS = ("an", "pos", "move")
@@ -108,10 +109,12 @@ class ExportReport:
     hidden_groups: int = 0
     hidden_by_rules: int = 0                                     # characters a display rule did not show
     zh_lines: int = 0
+    zh_kept: int = 0                                             # Traditional display: lines already Traditional
     zh_script: str = "off"
     zh_variant: str = ""
     uncertain: int = 0
     positions_overridden: int = 0                                # source \an/\pos/\move replaced by the user's position
+    scroll_effects_scaled: int = 0                               # source Banner / Scroll rescaled to the template canvas
     karaoke_lines: int = 0                                       # lines with SubKit karaoke
     karaoke_fx_lines: int = 0
     karaoke_fx_events: int = 0
@@ -133,6 +136,7 @@ class ExportReport:
     empty_events_removed: int = 0
     annotation_order: str = "end"
     order_layer_events: int = 0
+    font_swap: dict[str, Any] = field(default_factory=dict)
 
     @property
     def traditional_lines(self) -> int:
@@ -279,7 +283,8 @@ def _member_sig(m: Member, anns: list, alias: Optional[str], include_actor: bool
     return (m.group, m.start, m.end, m.layer, m.style, tuple(m.margins or ()), m.effect, m.role, m.lane, m.source_kind,
             tuple((r.text, r.kind, r.src, r.e, r.a, r.b, r.ins, r.render_src, r.render_e) for r in m.runs),
             repr(sorted(m.overrides.items())) if m.overrides else "", repr(m.format) if m.format else "",
-            bool(m.extra.get("source_style")), bool(m.extra.get("karaoke_off")), alias,
+            bool(m.extra.get("source_style")), bool(m.extra.get("karaoke_off")), bool(m.extra.get(SOURCE_TAGS_OFF)),
+            bool(m.extra.get(EFFECT_OWN)), alias,
             (sp.get("display"), sp.get("label"), sp.get("character")) if include_actor else None,
             tuple((a.id, a.kind, a.text, a.status, repr(a.parts), repr(sorted((a.layout or {}).items())), repr(a.anchor))
                   for a in anns), ksig, m.lang, pinyin_mode)
@@ -290,6 +295,9 @@ def build_ass(doc: Document, sources: dict[str, Source], template: AssDocument, 
               video_height: Optional[int] = None, cache: Optional[ExportCache] = None,
               character_book=None, runner=None) -> tuple[AssDocument, ExportReport]:
     opts = opts or ExportOptions()
+    display = opts.display.for_document(doc)          # which Chinese sources already are Traditional
+    if display is not opts.display:
+        opts = replace(opts, display=display)
     rep = ExportReport(hidden_groups=sum("hidden" in g.flags for g in doc.groups))
     rep.replacement_key = opts.display.replacements
     reference_rows = {}
@@ -360,7 +368,7 @@ def build_ass(doc: Document, sources: dict[str, Source], template: AssDocument, 
             rescale[sid] = (tx / old_x, ty / old_y, sb)
             resample(tmp, tx, ty, video_height=video_height)
         used = {doc.members[mid].style for mid in owners if doc.members[mid].extra.get("source_style")}
-        used.update(name for mid in owners for name in _reset_styles(doc.members[mid].text))
+        used.update(name for mid in owners for name in _reset_styles(rendered_text(doc.members[mid])))
         for st in tmp.styles:
             if st.name not in used:
                 continue
@@ -423,6 +431,10 @@ def build_ass(doc: Document, sources: dict[str, Source], template: AssDocument, 
             slot = slots.get(mid)
             fade = fades.get(mid)
             fade_raw = fade.raw if fade is not None else ""
+            # the source's own Banner / Scroll counts the source's canvas pixels; one set in DuoSub is already ours
+            effect_in_source = sid in rescale and effect_from_source(m, sources)
+            if effect_in_source and is_scroll_effect(m.effect) and scale_effect(m.effect, *rescale[sid][:2]) != m.effect:
+                rep.scroll_effects_scaled += 1
             sig = (_member_sig(m, anns, alias, opts.include_actor, kara.view_signature(kview), opts.pinyin_mode), actor, slot, g.kind, fade_raw) if cache is not None else None
             if cache is not None:
                 hit = cache.members.get(m.id)
@@ -430,15 +442,20 @@ def build_ass(doc: Document, sources: dict[str, Source], template: AssDocument, 
                     results[m.id] = hit[1]
                     continue
             shown = m
-            if fade_raw:
+            if m.extra.get(SOURCE_TAGS_OFF):
+                # without the source's tags, so they neither render nor cut a karaoke syllable apart
                 shown = copy.copy(m)
+                shown.runs = rendered_runs(m)
+            if fade_raw:
+                shown = copy.copy(shown)
                 shown.overrides = {**m.overrides, "raw": str(m.overrides.get("raw") or "") + fade_raw}
             aliases = {name: target for (source, name), target in style_alias.items() if source == sid}
             if aliases:
                 shown = copy.copy(shown)
-                shown.runs = [r.copy(text=_alias_resets(r.text, aliases)) if run_source(m, r) == sid else r for r in m.runs]
+                shown.runs = [r.copy(text=_alias_resets(r.text, aliases)) if run_source(m, r) == sid else r
+                              for r in shown.runs]
             mo = _layout_member(doc, shown, anns, sid, alias, rescale, opts, cache, kview, out.style(alias or m.style), actor, slot, out.style_map() if opts.display.punctuation_layers_for(m)[1] else None,
-                                reference_row=reference_rows.get(mid))
+                                reference_row=reference_rows.get(mid), effect_in_source=effect_in_source)
             rep.laid_out += 1
             results[m.id] = mo
             if mo.glosses and mo.event.kind == "Dialogue":
@@ -530,6 +547,7 @@ def build_ass(doc: Document, sources: dict[str, Source], template: AssDocument, 
             rep.replacement_matches += mo.replacements
             rep.replacement_deleted += len(mo.replacement_deleted)
             rep.zh_lines += int(mo.converted)
+            rep.zh_kept += int(opts.display.keeps_glyphs(doc.members[mid]))
             rep.zh_script = opts.display.direction
             if opts.display.direction == "traditional":
                 rep.zh_variant = opts.display.traditional_label
@@ -923,7 +941,7 @@ def _generate_glosses(out, results, mids, measure_cache, *, gap=2.0, runner=None
 def _layout_member(doc: Document, m: Member, anns: list, sid: Optional[str], alias: Optional[str],
                    rescale: dict[str, tuple[float, float, float]], opts: ExportOptions,
                    cache: Optional[ExportCache], kview=None, style_obj=None, actor=None, ktv_slot=None, styles=None,
-                   *, reference_row=None) -> _MemberOut:
+                   *, reference_row=None, effect_in_source: bool = False) -> _MemberOut:
     shown = m
     hidden = 0
     punctuation, fonts = opts.display.punctuation_layers_for(m)
@@ -951,9 +969,10 @@ def _layout_member(doc: Document, m: Member, anns: list, sid: Optional[str], ali
     warnings = []
     glosses = parse_glosses(text, warnings)
     conversion_changed = gloss_changed = False
+    keep = opts.display.keeps_glyphs(m)            # already Traditional: characters change one for one
     for gloss in glosses:
         if opts.display.gloss_for(m, gloss.text):
-            note = opts.display.convert(gloss.text)
+            note = opts.display.convert(gloss.text, opts.display.gloss_keeps(m, gloss.text))
             gloss_changed |= note != gloss.text
             gloss.text = note
     warnings.extend(f"Raw 写法有误：{mark}（应写为 {{@Raw=文字}}，文字里不能含 }}）"
@@ -968,7 +987,7 @@ def _layout_member(doc: Document, m: Member, anns: list, sid: Optional[str], ali
         bounds, ends = replacements.bounds, list(replacements.bounds)
         if reference_row is not None:
             from ..ass.text import plain_text
-            generated = display_text(text, opts.display)[0] if opts.display.converted_for(m) else text
+            generated = display_text(text, opts.display, keep)[0] if opts.display.converted_for(m) else text
             reference_row.update(strategy="replacement", generated=plain_text(generated, breaks="\n"),
                 reason="已应用工程批量替换；使用替换后的正文，避免原配字幕恢复已替换或删除的文字。")
     merged = opts.display.merge_for(m) and any(t.kind == "break" and not t.protected for t in tokenize(text))
@@ -993,7 +1012,7 @@ def _layout_member(doc: Document, m: Member, anns: list, sid: Optional[str], ali
     font_positions: dict[str, set[int]] = {}
     if has_punctuation:
         if converted and not reference_applied:
-            converted_text, converted_bounds = display_text(text, opts.display)
+            converted_text, converted_bounds = display_text(text, opts.display, keep)
             conversion_changed |= converted_text != text
             text = converted_text
             ends = [converted_bounds[i] for i in ends] if bounds else converted_bounds
@@ -1018,7 +1037,7 @@ def _layout_member(doc: Document, m: Member, anns: list, sid: Optional[str], ali
             else:
                 bounds, ends = merge_bounds, merge_ends
         if converted and not reference_applied:
-            converted_text, conversion_bounds = display_text(text, opts.display)
+            converted_text, conversion_bounds = display_text(text, opts.display, keep)
             conversion_changed |= converted_text != text
             text = converted_text
             if bounds:
@@ -1074,22 +1093,25 @@ def _layout_member(doc: Document, m: Member, anns: list, sid: Optional[str], ali
         start, end = max(0, ms_to_cs(ktv_slot.start)), min(end, max(0, ms_to_cs(ktv_slot.end)))
         text, _ = apply_overrides(text, {"an": ktv_slot.an, "pos": [ktv_slot.x, ktv_slot.y]})
         if kview is None or kview.kind == "none":
-            from ..karaoke_fx.base import color
+            from ..karaoke_fx.base import fills
             st = style_obj or Style.new(style)
             wait = max(0, ms_to_cs(m.start)*10 - start*10)
-            text = (f"{{\\1c{color(st.get('SecondaryColour'))}\\t({wait},{wait+1},"
-                    f"\\1c{color(st.get('PrimaryColour'))})}}" + text)
+            unsung, sung = fills(st)
+            text = f"{{{unsung}\\t({wait},{wait+1},{sung})}}" + text
     kind = "Comment" if (m.role == "comment" or m.source_kind == "Comment") else "Dialogue"
     untimed = kind == "Dialogue" and (end <= start or max(0, ms_to_cs(m.end)) <= max(0, ms_to_cs(m.start)))
     if untimed:
         kind = "Comment"
     margins = list(m.margins or [0, 0, 0])
+    effect = m.effect or ""
     if sid in rescale:
         sx, sy, _sb = rescale[sid]
         margins = [round(margins[0] * sx), round(margins[1] * sx), round(margins[2] * sy)]
+        if effect_in_source:                 # scrolling speed and range in the template's canvas pixels
+            effect = scale_effect(effect, sx, sy)
     ev = Event(kind=kind, layer=m.layer, start=start, end=end, style=style, name=name,
                margin_l=margins[0], margin_r=margins[1],
-               margin_v=margins[2], effect=m.effect or "", text=text)
+               margin_v=margins[2], effect=effect, text=text)
     return _MemberOut(event=ev, source_text=source_text, ruby_font_context=ruby_font_context, ids=ids, hidden_by_rules=hidden, overridden=overridden, kview=kview, untimed=untimed,
                       karaoke_stripped=stripped, converted=conversion_changed or (kind == "Dialogue" and gloss_changed),
                       display_bounds=bounds, display_ends=ends,

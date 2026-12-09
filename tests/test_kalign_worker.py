@@ -20,7 +20,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from subkit import proc
+from subkit import audio, autotime, proc
 from subkit.kalign import cache, dialogue, models, song, worker
 from tools.eval import kalign_eval
 from tools.eval import dialogue_product_eval as product_eval
@@ -95,15 +95,31 @@ class WorkerTests(unittest.TestCase):
         del data["kind"]
         self.assertEqual(worker.request_from_json(data).kind, "song")
 
+    def test_dialogue_allow_download_requires_boolean(self):
+        data = asdict(self.dialogue_request())
+        for value in (True, False):
+            data["options"] = {"allow_download": value}
+            self.assertEqual(worker.request_from_json(data).options, data["options"])
+        for value in (0, 1, "false", None, []):
+            data["options"] = {"allow_download": value}
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "allow_download"):
+                worker.request_from_json(data)
+
     def test_dialogue_whole_episode_cache_progress_and_realign_edits(self):
         request = self.dialogue_request()
-        vocals = np.zeros((44100, 2), np.float32)
+        request.lines.append(dialogue.DialogueLine("i", "outside", 9000, 9500, "あ", "outside-signature"))
+        mix = np.zeros((44100, 2), np.float32)
+        tone = np.sin(np.arange(22050) * (2 * np.pi * 500 / 44100)).astype(np.float32)
+        vocals = mix.copy()
+        vocals[11025:33075, 0] = tone
         events = []
         notify = lambda *args: events.append(args)
-        with patch.object(proc, "run", return_value=SimpleNamespace(stdout=vocals.astype("<f4").tobytes())) as extract, \
+        with patch.object(proc, "run", return_value=SimpleNamespace(stdout=mix.astype("<f4").tobytes())) as extract, \
                 patch.object(models, "separate_vocals", return_value=vocals) as separate, \
                 patch.object(models, "mms_emission", return_value=self.emission("mms")) as mms, \
-                patch.object(models, "kana_emission", return_value=self.emission("kana")) as kana:
+                patch.object(models, "kana_emission", return_value=self.emission("kana")) as kana, \
+                patch.object(audio, "compute_features", wraps=audio.compute_features) as features, \
+                patch.object(dialogue, "align_dialogue", wraps=dialogue.align_dialogue) as align:
             result = worker.run_request(request, notify)
             self.assertEqual(worker.run_request(request, notify), result)
             request.lines[0].signature = "edited"
@@ -120,14 +136,93 @@ class WorkerTests(unittest.TestCase):
         for name in ("mms", "kana"):
             self.assertEqual(cache.load_emission(directory, name).log_probs.dtype, np.float16)
         self.assertFalse((directory / "vocals.npy").exists())
-        self.assertTrue((directory / "rms.npy").is_file())
+        self.assertTrue(cache.dialogue_cache_complete(directory))
+        features.assert_called_once()
+        mono16 = features.call_args.args[0]
+        self.assertEqual((mono16.shape, mono16.dtype), ((16000,), np.float32))
+        self.assertIs(mms.call_args.args[0], mono16)
+        self.assertIs(kana.call_args.args[0], mono16)
+        activity = np.load(directory / "activity.npy", allow_pickle=False)
+        self.assertEqual((activity.shape, activity.dtype), ((100,), np.float32))
+        self.assertGreater(float(activity.max()), 0)
+        np.testing.assert_array_equal(activity, autotime._snap_activity(audio.compute_features(mono16)))
+        self.assertEqual(align.call_count, 3)
+        for call in align.call_args_list:
+            np.testing.assert_array_equal(call.kwargs["activity"], activity)
         self.assertEqual(json.loads((directory / "dialogue.json").read_text(encoding="utf-8")), edited)
         self.assertEqual(edited[0]["signature"], "edited")
+        self.assertIsNotNone(edited[0]["speech_start"])
+        self.assertEqual([row["rule"] for row in edited], [5, 5, 5])
+        self.assertEqual([row["at"] for row in edited], [[100, 900], [1000, 1200], [9000, 9500]])
+        self.assertEqual([row["near"] for row in edited], [[False, False], [False, False], [False, False]])
         self.assertEqual(result[1]["flags"], ["no_text"])
         self.assertIsNone(result[1]["speech_start"])
-        self.assertIn(("align", 0, 2), events)
-        self.assertIn(("align", 1, 2), events)
-        self.assertIn(("align", 2, 2), events)
+        self.assertEqual(result[2]["flags"], [])
+        self.assertIsNone(result[2]["speech_start"])
+        self.assertIsNone(result[2]["speech_end"])
+        for done in range(4):
+            self.assertIn(("align", done, 3), events)
+
+    def test_old_dialogue_cache_separates_once_to_add_activity_only(self):
+        request = self.dialogue_request()
+        directory = Path(request.cache_dir) / "kalign" / cache.cache_key(self.video, 1, None)
+        cache.write_emission(directory, self.emission("mms"), dtype=np.float16)
+        cache.write_emission(directory, self.emission("kana"), dtype=np.float16)
+        cache.write_array(directory / "rms.npy", np.zeros(100))
+        cache.write_json(directory / "dialogue.json", [])
+        self.assertFalse(cache.dialogue_cache_complete(directory))
+        vocals = np.zeros((44100, 2), np.float32)
+        with patch.object(proc, "run", return_value=SimpleNamespace(stdout=vocals.tobytes())) as extract, \
+                patch.object(models, "separate_vocals", return_value=vocals) as separate, \
+                patch.object(models, "rms_db_10ms") as rms, \
+                patch.object(models, "mms_emission") as mms, \
+                patch.object(models, "kana_emission") as kana:
+            result = worker.run_request(request, lambda *args: None)
+            self.assertEqual(worker.run_request(request, lambda *args: None), result)
+        extract.assert_called_once()
+        separate.assert_called_once()
+        rms.assert_not_called()
+        mms.assert_not_called()
+        kana.assert_not_called()
+        self.assertTrue(cache.dialogue_cache_complete(directory))
+
+    def test_dialogue_cache_complete_requires_every_entry_to_be_a_file(self):
+        directory = self.root / "whole"
+        directory.mkdir()
+        names = ("dialogue.json", "rms.npy", "activity.npy", "mms.json", "mms.npy", "kana.json", "kana.npy")
+        for name in names:
+            (directory / name).touch()
+        self.assertTrue(cache.dialogue_cache_complete(str(directory)))
+        for name in names:
+            with self.subTest(name=name):
+                path = directory / name
+                path.unlink()
+                self.assertFalse(cache.dialogue_cache_complete(directory))
+                path.mkdir()
+                self.assertFalse(cache.dialogue_cache_complete(directory))
+                path.rmdir()
+                path.touch()
+
+    def test_dialogue_download_disabled_reports_missing_before_model_loader(self):
+        request = self.dialogue_request()
+        request.options = {"allow_download": False}
+        path, output = self.root / "request.json", self.root / "result.json"
+        path.write_text(json.dumps(asdict(request)), encoding="utf-8")
+        torch = fake_torch()
+        torch.hub = SimpleNamespace(get_dir=lambda: str(self.root))
+        get_model = Mock()
+        modules = {"torch": torch, "demucs.apply": SimpleNamespace(apply_model=Mock()),
+                   "demucs.pretrained": SimpleNamespace(get_model=get_model)}
+        raw = np.zeros((44100, 2), dtype="<f4").tobytes()
+        out = io.StringIO()
+        with patch.dict(sys.modules, modules), redirect_stdout(out), \
+                patch.object(proc, "run", return_value=SimpleNamespace(stdout=raw)):
+            self.assertEqual(worker.main([str(path), str(output)]), 1)
+        get_model.assert_not_called()
+        self.assertFalse(output.exists())
+        events = [worker.parse_progress(s) for s in out.getvalue().splitlines()]
+        self.assertEqual(events[-1], {"error": "models_missing"})
+        self.assertNotIn("download", [e.get("stage") for e in events])
 
     def test_dialogue_cache_identity_ignores_rows_but_separates_song_track_and_models(self):
         key = cache.cache_key(self.video, 1, None)

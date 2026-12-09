@@ -105,7 +105,8 @@ def position_slots(doc, slots, out, styles, generator, ruby_gap):
                 if out.style(ruby) is None:
                     from ..ruby.generate import derive_ruby_style
                     out.styles.append(derive_ruby_style(st, ruby))
-                tops.append(top - generator.line_height(ruby) - ruby_gap)
+                # furigana clear the lyric by the gap between the two outlines
+                tops.append(top - generator.line_height(ruby) - ruby_gap - st.outline - out.style(ruby).outline)
         slot = slots[original]
         shift = (min(margins) - min(tops) if slot.index == 0 else
                  out.playres[1] - min(margins) - max(bottoms))

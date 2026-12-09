@@ -27,11 +27,15 @@ def M(text, anchor, *children):
 
 MENU_TREE = (
     M("文件(&F)", "project",
-      A("file.new", "新建工程…", "Ctrl+Shift+N", "project"), A("file.open", "打开工程…", "Ctrl+O", "project"), None,
+      A("file.new", "新建工程…", "Ctrl+Shift+N", "project"), A("file.open", "打开工程…", "Ctrl+O", "project"),
+      A("file.close_project", "关闭工程", anchor="project-lock"), None,
       A("file.save", "保存", "Ctrl+S", "save"), A("file.ask_save", "关闭或换集时询问是否保存", anchor="save", kind="check"), None,
       M("导出", "export", A("file.export", "发布用 ASS…", "Ctrl+E", "export"),
         A("file.export_season", "整季发布用 ASS…", anchor="export-season"),
-        A("file.export_review_list", "标记和隐藏的句子…", anchor="hide-mark")), None,
+        A("file.export_review_list", "标记和隐藏的句子…", anchor="hide-mark")),
+      A("file.render_check", "检查渲染…", anchor="render-check"),
+      A("file.restore_backup", "从备份还原…", anchor="backups"),
+      A("file.import_changeset", "导入变更单（逐条批准）…", anchor="changeset"), None,
       A("project.template", "样式模板：字体、颜色和位置…", anchor="template"), None, A("file.quit", "退出", anchor="project")),
     M("集(&P)", "project", A("episode.add", "添加一集…", anchor="add-episode"),
       A("episode.batch", "自动导入整季…", anchor="batch"), A("episode.batch_bilingual", "自动导入整季（双语字幕）…", anchor="batch"), None,
@@ -52,12 +56,16 @@ MENU_TREE = (
       M("转为", "review", A("group.to_song", "歌曲（K 轴）…"), A("group.to_dialogue", "普通台词…"), A("group.to_sign", "屏幕字…")),
       M("位置", "position", *(A("position." + key, text, anchor="position") for key, text in
         (("left", "左侧说话人"), ("right", "右侧说话人"), ("top", "移到顶部"), ("bottom", "移到底部"), ("alt", "底部第二人"))), None,
-        A("position.restore", "恢复原位置", anchor="position")),
+        A("position.restore", "恢复原位置", anchor="position"), None,
+        A("position.scroll_off", "去掉滚动特效", anchor="scroll-effect"), A("position.effect", "特效栏…", anchor="scroll-effect"),
+        A("position.effect_restore", "恢复原字幕的特效栏", anchor="scroll-effect")),
       A("watch.transform", "自由变换", "T", "transform"), None,
       A("group.hide", "隐藏（不显示、不导出）", "Ctrl+H", "hide-mark", "check"), A("group.mark", "标记待复查", "Ctrl+M", "hide-mark", "check"),
       A("group.mark_note", "编辑标记备注…", anchor="hide-mark")),
     M("时间轴(&T)", "timing", A("time.set", "设置开始和结束时间…", "Ctrl+T", "timing"), A("time.shift", "整体平移…", "Ctrl+Shift+T", "timing"),
-      A("time.adopt", "采用建议时间", "C", "timing"), A("time.start_minus", "开始时间 −1 帧", "[", "timing"),
+      A("time.adopt", "采用建议时间", "C", "timing"),
+      A("time.refind", "按当前位置重找建议", "Shift+C", "dialogue-align"),
+      A("time.start_minus", "开始时间 −1 帧", "[", "timing"),
       A("time.start_plus", "开始时间 +1 帧", "]", "timing"), A("time.end_minus", "结束时间 −1 帧", "Shift+[", "timing"),
       A("time.end_plus", "结束时间 +1 帧", "Shift+]", "timing"), None,
       M("统一两种语言的时间", "unify-times", A("time.unify_original", "用原声字幕的时间", anchor="unify-times"),
@@ -74,7 +82,8 @@ MENU_TREE = (
           A("k.import", "读入原字幕的 K 轴", anchor="karaoke"),
           *(M(label, "karaoke", *(A(f"k.{kind}_{scope}", name + dots, anchor="karaoke") for scope, name in
             (("line", "这一句"), ("selected", "选中的句"), ("song", "整首歌")))) for kind, label, dots in
-            (("redistribute", "重新分配翻译拍", ""), ("align_times", "翻译时间对齐原声", ""), ("fade", "淡入淡出", "…")))),
+            (("redistribute", "重新分配翻译拍", ""), ("align_times", "翻译时间对齐原声", ""), ("fade", "淡入淡出", "…"),
+             ("source_tags_off", "不用原字幕特效", ""), ("source_tags_on", "恢复原字幕特效", "")))),
         M("特效", "karaoke-fx", *(D(label, "karaoke-fx", "radio") for label in
           ("渐变扫过", "瞬间变色", "描边先出", "无", "放大弹出", "发光", "变色 / 彩虹", "逐字淡入淡出", "擦除", "跳动", "抖动", "星光 / 粒子", "飞入飞出", "字形变化", "惊恐颤抖")), None,
           A("k.parameters", "参数…", anchor="karaoke-fx"))),
@@ -103,12 +112,14 @@ MENU_TREE = (
     M("显示规则(&D)", "display-rules", A("display.hide_period", "隐藏日文句末「。」（只影响预览和导出，原文不变）", anchor="readings", kind="check"),
       M("中文显示为", "readings", *(D(t, kind="radio") for t in ("原样（不转换）", "简体", "繁体")), None,
         *(D(t) for t in ("对白", "歌词", "屏幕字等", "旁注（中文行）", "日文行上不含假名的旁注", "{@Raw=…} 里的文字"))),
-      M("繁体用字", "readings", *(D(t, kind="radio") for t in ("台湾（默认）", "香港", "标准繁体")), D("同时转换用语（例：软件↔軟體）")),
+      M("繁体用字", "readings", *(D(t, kind="radio") for t in ("台湾（默认）", "香港", "标准繁体")), D("同时转换用语（例：软件↔軟體）"),
+        None, *(D(t, kind="radio") for t in ("已是繁体的行保持原字（默认）", "中文都当作繁体，保持原字", "中文都当作简体，全部转换"))),
       M("两行合成一行（中间两个空格）", "readings", *(M(lane, "readings", *(D(t) for t in ("对白", "歌词", "屏幕字等"))) for lane in ("翻译（繁中）", "原声（日语）"))), None,
       M("标点方案", "display-rules", D("（还没有方案）", "display-rules", "plain"), None, A("display.punctuation", "标点和空格…", anchor="display-rules")),
       A("display.replacements", "批量替换…", anchor="display-replacements")),
     M("工具(&O)", "review", M("检查", "review", A("tools.check", "顺序、原文去向、待办"), A("tools.check_fonts", "字体（缺字体、缺字）", anchor="fonts"),
-      A("tools.check_selfref", "自称（私 的读法）…", anchor="readings")),
+      A("tools.check_selfref", "自称（私 的读法）…", anchor="readings"),
+      A("project.terms", "术语（全季译名是否一致）…", anchor="terms")),
       M("审议", "review-packet", A("tools.export_review", "导出审议包（发布前给大模型复查）…", anchor="review-packet"), A("tools.import_review", "导回审议意见…", anchor="review-answers")),
       M("重复段落", "passages", A("tools.passage_library", "重复段落库…", anchor="passages"), A("tools.record_passage", "记为重复段落…", anchor="passages"),
         A("tools.find_passage", "查找并套用…", anchor="passages")),
@@ -132,7 +143,7 @@ def entries(tree=MENU_TREE):
 MENU_IDS = {item[1] for item in entries() if item[1]}
 NEW_MENU_IDS = set('''group.duplicate group.confirm group.unconfirm group.cursor_to_prev group.cursor_to_next
     group.add_original group.add_translation group.ai_listen group.hide group.mark group.mark_note
-    time.set time.adopt time.start_minus time.start_plus time.end_minus time.end_plus ruby.edit ruby.regen ruby.regen_all
+    time.set time.adopt time.refind time.start_minus time.start_plus time.end_minus time.end_plus ruby.edit ruby.regen ruby.regen_all
     nav.prev nav.next play.prev_group play.next_group play.frame_back play.frame_forward tools.shortcuts'''.split())
 
 
@@ -217,6 +228,7 @@ class NewMenuItemsTests(unittest.TestCase):
             "group.add_translation": ("_add_language_dialog", (["a"], "translation"), {}),
             "group.ai_listen": ("_start_listening", ("a",), {}), "group.mark_note": ("_mark_note_dialog", (["a"],), {}),
             "time.set": ("_group_times_dialog", (["a"],), {}), "time.adopt": ("_adopt_timing", (), {}),
+            "time.refind": ("_refind_timing", (), {}),
             "ruby.edit": ("_f2", (), {}), "ruby.regen": ("_regen_current", (False,), {}), "ruby.regen_all": ("_regen_current", (True,), {}),
             "nav.prev": ("_step_group", (-1,), {}), "nav.next": ("_step_group", (1,), {}),
             "play.prev_group": ("_play_neighbour", (-1,), {}), "play.next_group": ("_play_neighbour", (1,), {}),

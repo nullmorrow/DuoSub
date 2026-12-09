@@ -7,9 +7,10 @@ from dataclasses import asdict
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from subkit.core import karaoke
 from subkit.core.ops import Editor
-from subkit.model.document import Document, Group, Member, Run
+from subkit.model.document import Annotation, Document, Group, Member, Run
 from subkit.kalign.request import build_dialogue_request, build_song_request, line_signature
-from subkit.kalign import worker
+from subkit.kalign import tokens, worker
+from subkit_app import dialogue_alignment
 
 
 class RequestTests(unittest.TestCase):
@@ -87,8 +88,8 @@ class DialogueRequestTests(unittest.TestCase):
         group.members.append(mid)
         return group, member
 
-    def build(self):
-        return build_dialogue_request(self.doc, video="fake.mkv", audio_track=2, cache_dir="cache")
+    def build(self, **kwargs):
+        return build_dialogue_request(self.doc, video="fake.mkv", audio_track=2, cache_dir="cache", **kwargs)
 
     def test_group_times_order_multiple_members_and_metadata_roundtrip(self):
         self.add("later", "late", 5000)
@@ -124,8 +125,30 @@ class DialogueRequestTests(unittest.TestCase):
     def test_readings_signature_and_manual_edges_are_preserved(self):
         _, member = self.add("g", "jp", 1000)
         member.extra["time_src"] = {"start": "manual", "end": "adopted"}
-        with patch("subkit.kalign.dialogue.spoken_kana", return_value=("よみ", "signature")) as reading:
+        with patch("subkit.kalign.dialogue.spoken_kana", return_value=("よみ", "signature")) as reading, \
+                patch.object(tokens, "particle_positions_many", return_value=[set()]):
             request, meta = self.build()
-        reading.assert_called_once_with(self.doc, member)
+        reading.assert_called_once_with(self.doc, member, particles=set())
         self.assertEqual((request.lines[0].kana, meta["signatures"]["jp"]), ("よみ", "signature"))
         self.assertEqual(member.extra["time_src"], {"start": "manual", "end": "adopted"})
+
+    def test_batches_distinct_visible_texts_and_matches_app_signatures(self):
+        texts = ["はなはいい", "「は」へ"]
+        _, first = self.add("one", "jp1", 1000, text=texts[0])
+        _, second = self.add("two", "jp2", 2000, text=texts[1])
+        _, repeated = self.add("three", "jp3", 3000, text=texts[0])
+        self.doc.annotations["ruby"] = Annotation(
+            "ruby", "ruby", repeated.id, [{"ins": repeated.id, "a": 0, "b": 1}],
+            "は", "はー", status="manual", parts=[[0, 1, "はー"]])
+        options = {"allow_download": False}
+        with patch.object(tokens, "particle_positions_many", return_value=[{2}, {3}]) as particles:
+            request, meta = self.build(options=options)
+        particles.assert_called_once_with(texts)
+        with patch.dict(dialogue_alignment._PARTICLES, dict(zip(texts, ({2}, {3}))), clear=True):
+            expected = {m.id: dialogue_alignment.signature(self.doc, m) for m in (first, second, repeated)}
+        self.assertEqual(meta["signatures"], expected)
+        self.assertEqual([ln.kana for ln in request.lines], ["はなわいい", "はえ", "はーなわいい"])
+        self.assertNotEqual(expected[first.id], expected[repeated.id])
+        self.assertEqual(request.options, options)
+        self.assertIsNot(request.options, options)
+        self.assertEqual(worker.request_from_json(asdict(request)), request)

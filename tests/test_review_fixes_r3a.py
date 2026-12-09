@@ -208,7 +208,7 @@ class RenderProofs(EpisodeFixture):
         # Measured with the pre-R3a source on the same soma temp copy (0.10.8); 0.20.0 only moves the 75 OP.CN
         # song lines one layer above their original (layer 1 -> 2), every other byte unchanged.  0.34.4 moves only the
         # x of 479 JP furigana \pos by at most ±2 px (reading ink, not its advance box, centred over the kanji).
-        self.assertEqual(hashlib.sha256(b).hexdigest(), "feb56624d40b92b9e0cdfc256f148e65b6ce1837b10eead14f801cc9a0470e7d")
+        self.assertEqual(hashlib.sha256(b).hexdigest(), "cbd2d359551368679ac7369b9087323175933c0c60d2b67c843c8f93d42c756f")  # 0.34.5: furigana \pos y only, up by the two outlines (gap measured between outlines)
         print(f"R3a soma 16:9 export byte-identical: {len(b)} UTF8 bytes SHA256={hashlib.sha256(b).hexdigest()}")
 
     def test_source_positions_resampled_and_inserted_tags_keep_episode_coordinates(self):

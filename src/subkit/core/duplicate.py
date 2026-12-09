@@ -7,9 +7,9 @@ Unlike passage memories this includes every member, annotation and local format.
 from __future__ import annotations
 
 import copy
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Iterable
 
-from ..model.document import Group, Run
+from ..model.document import Annotation, Group, Member, Run
 from ..model.ids import new_id
 from . import karaoke as kara
 from .readings import anchor_of
@@ -61,6 +61,58 @@ def _track(track: dict, mid: str, mapping: dict) -> dict:
     return out
 
 
+def copy_member(tx: Transaction, original: Member, group_id: str, *,
+                annotations: Iterable[Annotation], index: kara.KIndex) -> Member:
+    """Copy one member with independent identities and remapped character metadata."""
+    doc = tx.doc
+    m = copy.deepcopy(original)
+    m.id, m.group, m.rev = new_id("m_"), group_id, 0
+    m.runs, mapping = _runs(original.runs)
+    m.format = []
+    for span in original.format:
+        anchor = _anchor(span.get("anchor", []), mapping)
+        if anchor:
+            m.format.append({**copy.deepcopy(span), "anchor": anchor})
+    tx.add_member(m)
+    annotation_ids = {}
+    for old in annotations:
+        if old.member != original.id:
+            continue
+        anchor = _anchor(old.anchor, mapping)
+        if anchor:
+            ann = copy.deepcopy(old)
+            ann.id, ann.member, ann.anchor = new_id("a_"), m.id, anchor
+            tx.add_annotation(ann)
+            annotation_ids[old.id] = ann.id
+    saved = m.extra.get("before_sign_convert", {})
+    if "generated" in saved:
+        # Conversion keeps pre-images of automatically generated ruby.
+        # Its cleanup must refer to the copy, never the original member.
+        generated = {}
+        for aid, before in saved["generated"].items():
+            if aid in annotation_ids:
+                before_image = copy.deepcopy(before)
+                before_image.update(id=annotation_ids[aid], member=m.id,
+                                    anchor=_anchor(before_image.get("anchor", []), mapping))
+                generated[annotation_ids[aid]] = before_image
+        saved["generated"] = generated
+    # Materialize the effective current track: timing/edits may have followed
+    # characters here from another member, rather than being owned by original.id.
+    if index.has(original):
+        view = kara.effective(doc, original, idx=index)
+        track = kara.beats_to_track(original, view.beats, state=view.state, unit=view.unit,
+                                   effect={"preset": view.kind, "params": view.params},
+                                   edits=kara.edits_of(doc, original, index))
+        if view.issues:
+            track["issues"] = list(view.issues)
+        tx.set_track(_track(track, m.id, mapping))
+    # Converted lyrics also retain their inactive track for later restoration.
+    for track in kara.tracks_of(doc, original.id, dormant=True):
+        if track.get("dormant") or original.extra.get("karaoke_off"):
+            tx.set_track(_track(track, m.id, mapping))
+    return m
+
+
 def apply(tx: Transaction, selected: set[str]) -> list[str]:
     doc = tx.doc
     tx.keeps_text = True  # The session must not regenerate the copied automatic readings.
@@ -82,53 +134,9 @@ def apply(tx: Transaction, selected: set[str]) -> list[str]:
         member_ids = {}
         for mid in group.members:
             original = doc.members[mid]
-            m = copy.deepcopy(original)
-            m.id, m.group, m.rev = new_id("m_"), g.id, 0
-            m.runs, mapping = _runs(original.runs)
-            m.format = []
-            for span in original.format:
-                anchor = _anchor(span.get("anchor", []), mapping)
-                if anchor:
-                    m.format.append({**copy.deepcopy(span), "anchor": anchor})
-            tx.add_member(m)
+            m = copy_member(tx, original, g.id, annotations=annotations, index=index)
             member_ids[mid] = m.id
             g.members.append(m.id)
-            annotation_ids = {}
-            for old in annotations:
-                if old.member != mid:
-                    continue
-                anchor = _anchor(old.anchor, mapping)
-                if anchor:
-                    ann = copy.deepcopy(old)
-                    ann.id, ann.member, ann.anchor = new_id("a_"), m.id, anchor
-                    tx.add_annotation(ann)
-                    annotation_ids[old.id] = ann.id
-            saved = m.extra.get("before_sign_convert", {})
-            if "generated" in saved:
-                # Conversion keeps pre-images of automatically generated ruby.
-                # Its cleanup must refer to the copy, never the original member.
-                generated = {}
-                for aid, before in saved["generated"].items():
-                    if aid in annotation_ids:
-                        before_image = copy.deepcopy(before)
-                        before_image.update(id=annotation_ids[aid], member=m.id,
-                                            anchor=_anchor(before_image.get("anchor", []), mapping))
-                        generated[annotation_ids[aid]] = before_image
-                saved["generated"] = generated
-            # Materialize the effective current track: timing/edits may have followed
-            # characters here from another member, rather than being owned by mid.
-            if index.has(original):
-                view = kara.effective(doc, original, idx=index)
-                track = kara.beats_to_track(original, view.beats, state=view.state, unit=view.unit,
-                                           effect={"preset": view.kind, "params": view.params},
-                                           edits=kara.edits_of(doc, original, index))
-                if view.issues:
-                    track["issues"] = list(view.issues)
-                tx.set_track(_track(track, m.id, mapping))
-            # Converted lyrics also retain their inactive track for later restoration.
-            for track in kara.tracks_of(doc, mid, dormant=True):
-                if track.get("dormant") or original.extra.get("karaoke_off"):
-                    tx.set_track(_track(track, m.id, mapping))
         for cid in group.comments:
             c = copy.deepcopy(doc.comments[cid])
             c.id, c.group = new_id("c_"), g.id

@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Optional
 
@@ -30,9 +31,13 @@ from subkit.audio import (AudioFeatures, CACHE_VERSION, DETAIL_HOP_MS, HOP_MS, R
 from subkit.autotime import (HINT_SEARCH_MS, _snap_activity, calibrate_hint_padding,
                             calibrate_manual_hint_padding,
                             hint_speech_edges, speech_segments, suggest_group_times)
+from subkit.flicker import flicker_limit_ms
+from subkit.kalign.dialogue import DEFAULT_PADDING, stray_edges, suggest_times
 from subkit.model.document import Document
+from subkit.timing_confidence import Confidence, suggestion_confidence
 
 from .. import pool as job_pool
+from .position_bar import PRESETS as POSITION_PRESETS
 
 BLOCK_MS = HOP_MS       # one peak pair / feature frame per 10 ms
 DETAIL_SPAN_MS = 6000
@@ -273,6 +278,14 @@ def fmt_ms(ms: float) -> str:
     return f"{ms // 3600000}:{ms // 60000 % 60:02d}:{ms % 60000 / 1000:05.2f}"
 
 
+def _suggestion_appearance(confidence: Confidence | None) -> tuple[Qt.PenStyle, tuple[str, ...]]:
+    labels = ("建议开始", "建议结束")
+    if confidence is None:
+        return Qt.PenStyle.SolidLine, labels
+    style = {"high": Qt.PenStyle.SolidLine, "medium": Qt.PenStyle.DashLine, "low": Qt.PenStyle.DotLine}
+    return style[confidence.tier], tuple(f"{label} · {confidence.label}" for label in labels)
+
+
 class WaveformView(QWidget):
     help_anchor = "timing"
     seekRequested = Signal(int)                   # ms
@@ -308,7 +321,12 @@ class WaveformView(QWidget):
         self.hint_lines = False
         self.lead_in_ms, self.lead_out_ms = 270, 0
         self.dialogue_records = {}
-        self.dialogue_padding = (165, 250)
+        self.dialogue_aligner = None
+        self.dialogue_dirty = False
+        self.dialogue_snap_end = False
+        self.dialogue_follow_user = True
+        self.dialogue_padding = DEFAULT_PADDING
+        self.fps_provider: Callable[[], float | None] | None = None
         self._hint_cache: dict[tuple, dict] = {}
         self._hint_group_keys: dict[str, tuple] = {}
         self.k_suggestions: Optional[tuple[str, list, str]] = None
@@ -601,15 +619,25 @@ class WaveformView(QWidget):
             self._hint_group_keys.clear()
             return {"kind": group.kind, "start": [], "end": [], "onset": [], "offset": [], "suggested": None}
 
-    def _hint_neighbours(self, group):
+    def _hint_neighbour_groups(self, group):
         groups = sorted((g for g in self.doc.groups if "hidden" not in g.flags and g.kind in ("dialogue", "song") and g.members),
                         key=lambda g: self.doc.group_time(g))
         index = next(i for i, g in enumerate(groups) if g.id == group.id)
-        return (self.doc.group_time(groups[index - 1]) if index else None,
-                self.doc.group_time(groups[index + 1]) if index + 1 < len(groups) else None)
+        return (groups[index - 1] if index else None,
+                groups[index + 1] if index + 1 < len(groups) else None)
 
-    def set_dialogue_records(self, records) -> None:
+    @property
+    def has_dialogue_alignment(self) -> bool:
+        return bool(self.dialogue_records) or self.dialogue_aligner is not None
+
+    @property
+    def dialogue_keyframes(self):
+        return self.keyframes if self.dialogue_snap_end and self.keyframes is not None else []
+
+    def set_dialogue_records(self, records, aligner=None) -> None:
         self.dialogue_records = records
+        self.dialogue_aligner = aligner
+        self.dialogue_dirty = False
         if records and self.doc is not None:
             from ..dialogue_alignment import prefetch
             prefetch(self.doc, records)
@@ -618,44 +646,57 @@ class WaveformView(QWidget):
         self._refresh_hints()
 
     def dialogue_edge(self, group):
-        from ..dialogue_alignment import group_edge
+        from ..dialogue_alignment import group_edge, realign_group
+        # Bar-edge drags temporarily change member times before the undoable edit.
+        dragging_edge = self._drag is not None and self._drag.get("mode") in ("start", "end")
+        if self.dialogue_aligner is not None and not dragging_edge:
+            if realign_group(self.doc, group, self.dialogue_records, self.dialogue_aligner,
+                             follow_user=self.dialogue_follow_user):
+                self.dialogue_dirty = True
         return group_edge(self.doc, group, self.dialogue_records)
+
+    def flicker_limit(self) -> float:
+        fps = self.fps_provider() if self.fps_provider is not None else None
+        return flicker_limit_ms(fps)
 
     def _compute_group_hints(self, group) -> dict:
         if "hidden" in group.flags:
             return {"kind": group.kind, "start": [], "end": [], "onset": [], "offset": [], "suggested": None}
-        # Validate every time: text/ruby edits must invalidate cached edges.
-        edge = self.dialogue_edge(group) if self.dialogue_records else None
+        limit = self.flicker_limit()
+        # Text and reading edits can change the aligned edges without changing group times.
+        edge = self.dialogue_edge(group) if self.has_dialogue_alignment else None
+        previous, following = self._hint_neighbour_groups(group) if group.kind == "dialogue" else (None, None)
+        neighbours = tuple(self.doc.group_time(g) if g is not None else None for g in (previous, following))
         if edge is not None:
-            from subkit.kalign.dialogue import suggest_times
-            previous, following = self._hint_neighbours(group)
-            times, edges = [], []
-            if previous is not None:
-                times.append(previous)
-                edges.append(None)
-            index = len(times)
-            times.append(self.doc.group_time(group))
-            edges.append(edge)
-            if following is not None:
-                times.append(following)
-                edges.append(None)
-            values = suggest_times(edges, times, self.keyframes if self.keyframes is not None else [],
-                                   lead_in_ms=self.dialogue_padding[0], lead_out_ms=self.dialogue_padding[1],
-                                   previous="current")
-            return {"gid": group.id, "kind": group.kind, "start": [edge.speech_start],
-                    "end": [edge.speech_end], "onset": [], "offset": [],
-                    "suggested": values[index], "source": "aligned"}
+            index = int(previous is not None)
+            times = [t for t in (neighbours[0], self.doc.group_time(group), neighbours[1]) if t is not None]
+            aligned_edges = [self.dialogue_edge(g) if g.kind == "dialogue" else None
+                             for g in (previous, following) if g is not None]
+            aligned_edges.insert(index, edge)
+            if not stray_edges(aligned_edges, times)[index]:
+                # Keep the waveform clamped to the neighbours' current times.
+                edges = [None] * len(times)
+                edges[index] = edge
+                values = suggest_times(edges, times, self.dialogue_keyframes,
+                                       lead_in_ms=self.dialogue_padding[0], lead_out_ms=self.dialogue_padding[1],
+                                       previous="current", flicker_limit_ms=limit)
+                if values[index] is not None:
+                    return {"gid": group.id, "kind": group.kind, "start": [edge.speech_start],
+                            "end": [edge.speech_end], "onset": [], "offset": [],
+                            "suggested": values[index], "source": "aligned", "near": "near" in edge.flags,
+                            "flags": list(edge.flags)}
         key = self._group_hint_key(group)
         old = self._hint_group_keys.get(group.id)
-        neighbours = self._hint_neighbours(group) if group.kind == "dialogue" else (None, None)
         cached = self._hint_cache.get(key) if old == key else None
-        if cached is not None and cached["kind"] == group.kind and cached.get("neighbours") == neighbours:
+        if (cached is not None and cached["kind"] == group.kind
+                and cached.get("neighbours") == neighbours and cached.get("flicker_limit_ms") == limit):
             return cached
         _, start, end, lead_in, lead_out = key
         result = cached if cached is not None and cached["kind"] == group.kind else {}
         runs = result.get("runs")
         result.update({"gid": group.id, "kind": group.kind, "start": [], "end": [], "onset": [],
-                       "offset": [], "suggested": None, "neighbours": neighbours})
+                       "offset": [], "suggested": None, "neighbours": neighbours,
+                       "flicker_limit_ms": limit, "source": "energy"})
         if self._hints_failed or self._features is None:
             return result
         if group.kind == "dialogue":
@@ -664,16 +705,23 @@ class WaveformView(QWidget):
                 runs = speech_segments(activity, min(start, start + lead_in) - HINT_SEARCH_MS - 200,
                                        max(end, end - lead_out) + HINT_SEARCH_MS + 200)
             result["runs"] = runs
-            a, b = hint_speech_edges(activity, start, end, runs=runs,
-                                     lead_in_ms=lead_in, lead_out_ms=lead_out,
-                                     previous=neighbours[0], following=neighbours[1])
+            options = dict(lead_in_ms=lead_in, lead_out_ms=lead_out,
+                           previous=neighbours[0], following=neighbours[1])
+            a, b = hint_speech_edges(activity, start, end, runs=runs, **options)
+            suggested = suggest_group_times(activity, start, end, runs=runs, flicker_limit_ms=limit, **options)
+            if suggested is not None:
+                sa, sb = suggested
+                adopted_a, adopted_b = hint_speech_edges(
+                    activity, start if sa is None else sa, end if sb is None else sb, **options)
+                if sa is not None and adopted_a is not None:
+                    a = adopted_a
+                if sb is not None and adopted_b is not None:
+                    b = adopted_b
             if a is not None:
                 result["start"] = [a]
             if b is not None:
                 result["end"] = [b]
-            result["suggested"] = suggest_group_times(
-                activity, start, end, lead_in_ms=lead_in, lead_out_ms=lead_out,
-                previous=neighbours[0], following=neighbours[1], runs=runs)
+            result["suggested"] = suggested
         else:
             peaks = onset_peaks(self._features.onset, start, end)
             result["onset"] = peaks
@@ -686,10 +734,11 @@ class WaveformView(QWidget):
         return result
 
     def _nearby_hints(self) -> list[dict]:
-        if not (self.hint_lines or self.snap_onset) or self.doc is None or (not self.dialogue_records and (self._features is None or self._hints_failed)):
+        if (not (self.hint_lines or self.snap_onset) or self.doc is None
+                or (not self.has_dialogue_alignment and (self._features is None or self._hints_failed))):
             return []
         start, end = self.t0 - 800, self.t0 + self.span + 800
-        results = []
+        groups = []
         for group in self.doc.groups:
             if group.kind not in ("dialogue", "song"):
                 continue
@@ -697,19 +746,37 @@ class WaveformView(QWidget):
                 continue
             a, b = self.doc.group_time(group)
             if b >= start and a <= end:
-                results.append(self._group_hints(group))
-        return results
+                groups.append(group)
+        if self.dialogue_aligner is not None and not self.karaoke_mode:
+            from ..dialogue_alignment import prefetch_groups
+            prefetch_groups(self.doc, groups)
+        return [self._group_hints(group) for group in groups]
 
     def _refresh_hints(self) -> None:
         self._nearby_hints()
         self.timingSuggestionChanged.emit(self.suggested_times() is not None)
         self.update()
 
+    def _current_dialogue_hint(self) -> dict:
+        if (not self.karaoke_mode and self.hint_lines
+                and (self._features is not None or self.has_dialogue_alignment) and self._is_dialogue(self.current_gid)):
+            return self._group_hints(self.doc.group(self.current_gid))
+        return {}
+
     def suggested_times(self) -> Optional[tuple[int | None, int | None]]:
-        if not self.karaoke_mode and self.hint_lines and (self._features is not None or self.dialogue_records) and self._is_dialogue(self.current_gid):
-            group = self.doc.group(self.current_gid)
-            return self._group_hints(group)["suggested"]
-        return None
+        return self._current_dialogue_hint().get("suggested")
+
+    def suggestion_confidence(self, *, hint: dict | None = None) -> Confidence | None:
+        """Classify the current suggestion, reusing the displayed hint when supplied."""
+        if not self.has_dialogue_alignment:
+            return None
+        if hint is None:
+            hint = self._current_dialogue_hint()
+        suggested = hint.get("suggested")
+        if suggested is None:
+            return None
+        current = self.doc.group_time(self.doc.group(self.current_gid))
+        return suggestion_confidence(hint["source"], hint.get("flags", []), current, suggested)
 
     def _fail(self, e, generation: Optional[int] = None) -> None:
         if generation is not None and generation != self._load_generation:
@@ -725,6 +792,8 @@ class WaveformView(QWidget):
     def set_document(self, doc: Document) -> None:
         if self.doc is not doc:
             self.dialogue_records = {}
+            self.dialogue_aligner = None
+            self.dialogue_dirty = False
             self.k_selected = self.k_rest_selected = None
             self.kSelectionChanged.emit()
             self.clear_suggestions()
@@ -924,10 +993,12 @@ class WaveformView(QWidget):
                                 p.drawPolygon(QPolygonF([QPointF(x, y), QPointF(x, y + 8),
                                                          QPointF(x + direction * 6, y + 4)]))
                                 p.setBrush(Qt.BrushStyle.NoBrush)
-            suggested = self.suggested_times()
+            hint = self._current_dialogue_hint()
+            suggested = hint.get("suggested")
             if suggested:
-                p.setPen(QPen(QColor("#ffffff"), 1))
-                for t, label in zip(suggested, ("建议开始", "建议结束")):
+                style, labels = _suggestion_appearance(self.suggestion_confidence(hint=hint))
+                p.setPen(QPen(QColor("#ffffff"), 1, style))
+                for t, label in zip(suggested, labels):
                     if t is None:
                         continue
                     x = self.x_of(t)
@@ -1607,6 +1678,8 @@ class WaveformPanel(QWidget):
     speedChanged = Signal(float)
     karaokeToggled = Signal(bool)
     adoptTiming = Signal()
+    positionRequested = Signal(str)       # F10 / F11 「位置」: a position-bar preset for the watch-mode group
+    dialogueAutoChanged = Signal(str)
 
     def __init__(self, view: WaveformView, parent=None) -> None:
         super().__init__(parent)
@@ -1754,14 +1827,25 @@ class WaveformPanel(QWidget):
         self.padding_menu = self._combo_menu(self.settings_menu, "建议提前量", self.padding_mode, "timing")
         self.padding_menu.addSeparator()
         self.menu_actions[self.btn_recalibrate] = self._button_action(self.padding_menu, self.btn_recalibrate)
+        self._add_dialogue_menu()
         for button in (self.btn_follow, self.btn_pin, self.btn_retry):
             self.menu_actions[button] = self._button_action(self.settings_menu, button)
+        # 「位置」: the position bar's presets, only in F10 / F11 where the group editor is hidden.
+        self.position_buttons: dict[str, QToolButton] = {}
+        for action, label, tip in POSITION_PRESETS:
+            button = QToolButton(text=label)
+            button.setToolTip(tip)
+            button.help_anchor = "position"
+            button.clicked.connect(lambda _=False, a=action: self.positionRequested.emit(a))
+            button.hide()
+            self.position_buttons[action] = button
         self.wave_groups = []
         groups = (("视图", (self.btn_waveform, self.btn_spectrum, QLabel("缩放"), self.zoom,
                            self.lbl_span, self.btn_fit)),
                   ("播放", (self.speed_label, self.speed, self.btn_step)),
                   ("打轴", (self.btn_hint_lines, self.btn_adopt_time)),
-                  ("", (self.btn_settings,)))
+                  ("", (self.btn_settings,)),
+                  ("位置", tuple(self.position_buttons.values())))
         for index, (title, widgets) in enumerate(groups):
             group = QWidget()
             row = QHBoxLayout(group)
@@ -1782,6 +1866,7 @@ class WaveformPanel(QWidget):
             self.wave_groups.append(group)
             if title:   # e.g. 打轴 has only dialogue controls; on a song group the title would stand alone
                 _GroupVisibility(group, [w for w in widgets if not isinstance(w, QLabel)]).sync()
+        self.position_group = self.wave_groups.pop()   # F10 / F11 only; wave_groups are the edit layout's groups
         bl.addWidget(self.btn_hint)
         self.bar = bar
         lay.addWidget(bar)
@@ -1914,7 +1999,8 @@ class WaveformPanel(QWidget):
         # Lyric commands with a scope: kAction "<kind>:line|selected|song".
         self.scope_menus, self.scope_actions = {}, {}
         for kind, title, dots in (("redistribute", "重新分配翻译拍", ""), ("align_times", "翻译时间对齐原声", ""),
-                                  ("fade", "淡入淡出", "…")):
+                                  ("fade", "淡入淡出", "…"), ("source_tags_off", "不用原字幕特效", ""),
+                                  ("source_tags_on", "恢复原字幕特效", "")):
             menu = self.scope_menus[kind] = lyrics_menu.addMenu(title)
             menu.help_anchor = "karaoke"
             menu.menuAction().setProperty("help_anchor", "karaoke")
@@ -1926,6 +2012,8 @@ class WaveformPanel(QWidget):
                 actions[key] = action
         self.scope_menus["align_times"].setToolTipsVisible(True)
         self.scope_menus["align_times"].menuAction().setToolTip("翻译用原声的开始和结束时间，两行一起淡入淡出")
+        self.scope_menus["source_tags_off"].menuAction().setToolTip(
+            "预览和导出不用原字幕带在歌词里的特效标签（辉光、旧的 \\k 拍、\\t…），原稿不动；K 轴、淡入淡出和样式照常")
         self.redistribute_menu = self.scope_menus["redistribute"]
         self.redistribute_actions = self.scope_actions["redistribute"]
         self.k_fx.setParent(self.menu_controls)
@@ -2021,6 +2109,67 @@ class WaveformPanel(QWidget):
         menu.aboutToShow.connect(sync)
         sync()
         return action
+
+    def _add_dialogue_menu(self) -> None:
+        menu = self.dialogue_menu = self.settings_menu.addMenu("台词对齐")
+        menu.help_anchor = "dialogue-align"
+        menu.menuAction().setProperty("help_anchor", menu.help_anchor)
+        self._submenu_actions.append(menu.menuAction())
+        menu.setToolTipsVisible(True)
+        group = QActionGroup(menu)
+        self.dialogue_auto_actions = {}
+        tip = "打开有视频的一集时，在后台分析还没分析过的台词，进度显示在状态栏，可随时取消；分析过的集不再重复"
+        for mode, label in (("auto", "打开一集时自动分析（推荐）"), ("manual", "只在手动开始时分析")):
+            action = menu.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(mode == "auto")
+            action.setToolTip(tip)
+            action.setProperty("help_anchor", menu.help_anchor)
+            group.addAction(action)
+            action.triggered.connect(lambda _checked, value=mode: self._dialogue_auto_changed(value))
+            self.dialogue_auto_actions[mode] = action
+        menu.addSeparator()
+        follow_group = QActionGroup(menu)
+        self.dialogue_follow_actions = {}
+        tip = "把一句拖到或点到它的声音上，建议改在这个位置前后 0.3 秒内重新找；只是微调边界、或按 C 采用后，建议不再变化"
+        for mode, label in (("auto", "改了时间就按新位置重找（推荐）"),
+                            ("command", "只在按 Shift+C 时按新位置重找")):
+            action = menu.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(mode == "auto")
+            action.setToolTip(tip)
+            action.setProperty("help_anchor", menu.help_anchor)
+            follow_group.addAction(action)
+            action.triggered.connect(lambda _checked, value=mode: self._dialogue_follow_changed(value))
+            self.dialogue_follow_actions[mode] = action
+        menu.addSeparator()
+        snap = self.dialogue_snap_action = menu.addAction("建议结束吸附到画面切换线")
+        snap.setCheckable(True)
+        snap.setEnabled(False)
+        snap.setToolTip("按台词对齐的建议结束点，前 300 毫秒、后 250 毫秒内有画面切换线就对齐到它")
+        snap.setProperty("help_anchor", menu.help_anchor)
+        snap.triggered.connect(self._dialogue_snap_changed)
+
+    def _dialogue_auto_changed(self, mode: str) -> None:
+        if hasattr(self, "settings"):
+            self.settings.setValue("dialogue/auto_analysis", mode)
+        self.dialogueAutoChanged.emit(mode)
+
+    def _dialogue_follow_changed(self, mode: str) -> None:
+        if mode not in ("auto", "command"):
+            mode = "auto"
+        self.view.dialogue_follow_user = mode == "auto"
+        if hasattr(self, "settings"):
+            self.settings.setValue("dialogue/follow_rough", mode)
+        self.view._refresh_hints()
+
+    def _dialogue_snap_changed(self, enabled: bool) -> None:
+        if self.project is None:
+            return
+        self.project.data.setdefault("settings", {}).setdefault("dialogue_align", {})["snap_end"] = enabled
+        self.project.save()
+        self.view.dialogue_snap_end = enabled
+        self.view._refresh_hints()
 
     def _combo_menu(self, parent, title, combo, anchor):
         menu = parent.addMenu(title)
@@ -2119,6 +2268,11 @@ class WaveformPanel(QWidget):
         modifier = "Alt" if self.view.timing_mode == "select" else "Shift"
         self.btn_snap.setToolTip(f"点击/拖动时间时吸附到画面切换线（粉色）和相邻行的边界；按住 {modifier} 临时不吸附")
 
+    def set_watch_mode(self, on: bool) -> None:
+        """Show the 「位置」 buttons in F10 / F11; the edit layout has the group editor's position bar."""
+        for button in self.position_buttons.values():
+            button.setVisible(on)
+
     def set_karaoke_mode(self, enabled: bool) -> None:
         self.view.karaoke_mode = enabled
         self.view._bars = []
@@ -2147,6 +2301,13 @@ class WaveformPanel(QWidget):
 
     def set_settings(self, settings) -> None:
         self.settings = settings
+        mode = settings.value("dialogue/auto_analysis", "auto")
+        self.dialogue_auto_actions.get(mode, self.dialogue_auto_actions["auto"]).setChecked(True)
+        follow = settings.value("dialogue/follow_rough", "auto")
+        if not isinstance(follow, str) or follow not in self.dialogue_follow_actions:
+            follow = "auto"
+        self.dialogue_follow_actions[follow].setChecked(True)
+        self.view.dialogue_follow_user = follow == "auto"
         for key, button, hint in (("wave/hint_visible", self.btn_hint, self.hint),
                                   ("wave/khint_visible", self.btn_khint, self.khint)):
             visible = settings.value(key, True, type=bool)
@@ -2276,6 +2437,10 @@ class WaveformPanel(QWidget):
 
     def set_hint_context(self, project) -> None:
         self.project = project
+        dialogue_settings = project.data.get("settings", {}).get("dialogue_align", {}) if project is not None else {}
+        self.view.dialogue_snap_end = dialogue_settings.get("snap_end") is True
+        self.dialogue_snap_action.setChecked(self.view.dialogue_snap_end)
+        self.dialogue_snap_action.setEnabled(project is not None)
         self._episode_padding = None
         self._manual_padding = None
         self._dialogue_habit = None
@@ -2368,7 +2533,7 @@ class WaveformPanel(QWidget):
 
     def recalibrate_dialogue_padding(self) -> None:
         from subkit.kalign.dialogue import learn_habit
-        from ..dialogue_alignment import habit_samples, load_records
+        from ..dialogue_alignment import cache_complete, habit_samples, load_records
         edges, rows = [], []
         if self.view.doc is not None:
             a, b = habit_samples(self.view.doc, self.view.dialogue_records)
@@ -2382,9 +2547,12 @@ class WaveformPanel(QWidget):
                 folder = self.project.root / entry["path"]
                 try:
                     media = read_json(folder / "episode.json")["media"]
-                    records = load_records(media["video"]["path"], media.get("audio_track"), self.project.cache_dir)
+                    args = media["video"]["path"], media.get("audio_track"), self.project.cache_dir
+                    if not cache_complete(*args):
+                        continue  # Pool only cached analyses with refined vocal ends.
+                    records = load_records(*args)
                     if not records:
-                        continue          # never analysed: no samples, so do not load its document
+                        continue
                     doc = load_document(folder / "document.json")
                     a, b = habit_samples(doc, records)
                     edges.extend(a)
@@ -2421,7 +2589,7 @@ class WaveformPanel(QWidget):
         self.dialogue_padding_source = self.padding_source
         self.view.dialogue_padding = tuple(values)
         if mode == "manual":
-            habit = getattr(self, "_dialogue_habit", None) or (165, 250, "default", 0, 0)
+            habit = getattr(self, "_dialogue_habit", None) or (*DEFAULT_PADDING, "default", 0, 0)
             self.view.dialogue_padding = habit[:2]
             self.dialogue_padding_source = {"habit": "按我调过的行算出", "stored": "按我的对齐习惯", "default": "默认值"}[habit[2]]
         self.btn_recalibrate.setEnabled(mode in ("manual", "episode"))
@@ -2433,17 +2601,22 @@ class WaveformPanel(QWidget):
             return
         self.legend.setVisible(self.view.hint_lines)
         source = getattr(self, "padding_source", "同自动调轴设置")
-        aligned = (self.view._is_dialogue(self.view.current_gid)
-                   and self.view.dialogue_edge(self.view.doc.group(self.view.current_gid)) is not None)
+        hint = self.view._current_dialogue_hint()
+        aligned = hint.get("source") == "aligned"
         values = self.view.dialogue_padding if aligned else (self.view.lead_in_ms, self.view.lead_out_ms)
         if aligned:
             source = getattr(self, "dialogue_padding_source", "默认值")
-        origin = "按台词对齐" if aligned else "按人声能量"
+            origin = "按台词对齐（在你定的位置附近）" if hint.get("near") else "按台词对齐"
+        else:
+            origin = "按人声能量"
+        confidence = self.view.suggestion_confidence(hint=hint)
+        confidence_text = f"；置信：{confidence.label}（{confidence.reason}）" if confidence is not None else ""
         out = values[1]
         tail = f"结束前 {-out} 毫秒" if out < 0 else f"结束后 {out} 毫秒"
         self.legend.setText(
             '<span style="color:#ffd33d">■ ▷ 人声开始　■ ◁ 人声结束</span>　'
-            f'<span style="color:#ffffff">■ │ 建议时间：提前 {values[0]} 毫秒、{tail}（{source}）；建议来源：{origin}</span>　'
+            f'<span style="color:#ffffff">■ │ 建议时间：提前 {values[0]} 毫秒、{tail}（{source}）；'
+            f'建议来源：{origin}{confidence_text}</span>　'
             '<span style="color:#40e0d0">■ │ 起音</span>　<span style="color:#c9d1d9">■ │ 收音</span>　'
             '<span style="color:#f778ba">■ 粉线 画面切换</span>')
 

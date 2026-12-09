@@ -224,7 +224,8 @@ def prepare_reference(doc, sources, episode_dir: Path, rules, reference_path=Non
             if mid not in origins:
                 continue
             current = plain_text(m.text, breaks="\n")
-            automatic = plain_text(display_text(m.text, rules)[0], breaks="\n") if rules.converted_for(m) else current
+            keep = rules.keeps_glyphs(m)          # already Traditional: characters change one for one
+            automatic = plain_text(display_text(m.text, rules, keep)[0], breaks="\n") if rules.converted_for(m) else current
             row = dict(group=group.id, member=mid, start=m.start, end=m.end, lang=m.lang,
                 source_path="", source_event=None, imported="", baseline="", current=current,
                 reference="", automatic=automatic, generated=automatic, final="", strategy="opencc",
@@ -263,7 +264,8 @@ def prepare_reference(doc, sources, episode_dir: Path, rules, reference_path=Non
                     row["reason"] = "原配译文与导入正文不同且缺少原版同字形底稿，无法判断导入前改译，自动转换当前正文。"
                 else:
                     generated, strategy, reason = merge_reference(_flat(row["baseline"]), _flat(current),
-                                                                  _flat(row["reference"]), rules.convert)
+                                                                  _flat(row["reference"]),
+                                                                  lambda text: rules.convert(text, keep))
                     if strategy == "opencc":
                         generated = automatic  # honour per-token/Raw conversion scope
                     row.update(generated=generated, strategy=strategy, reason=reason)

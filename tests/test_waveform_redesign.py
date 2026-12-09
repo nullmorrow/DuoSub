@@ -31,7 +31,8 @@ class ToolbarGroups(unittest.TestCase):
             for widget in members:
                 self.assertIs(widget.parentWidget(), group)
         self.assertIn("缩放", [w.text() for w in p.wave_groups[0].findChildren(QLabel)])
-        self.assertEqual(len([w for w in p.bar.findChildren(QFrame) if w.frameShape() == QFrame.Shape.VLine]), 3)
+        self.assertEqual(len([w for w in p.bar.findChildren(QFrame) if w.frameShape() == QFrame.Shape.VLine
+                              and w.parentWidget() is not p.position_group]), 3)   # 位置 is F10 / F11 only
         for width in (600, 900, 1280):
             p.resize(width, 900)
             p.show()

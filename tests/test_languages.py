@@ -222,7 +222,7 @@ class LanguageRules(unittest.TestCase):
         ass, _ = ep.build_export(name_format="label")
         ass.save(self.path / "before.ass")
         self.assertEqual(hashlib.sha256((self.path / "before.ass").read_bytes()).hexdigest(),
-                         "b03fa1ed0e52480774da57e64dc0738661cf4194a36a73263cdf3df2e33c5f96")  # 0.20.0: song translation lines one layer above the original (was 0.10.8); 0.34.4: 479 JP furigana \pos x move by at most ±2 px (reading ink centred)
+                         "c4571815576c9a2aeace2853c74c84cddc84855870e07099217a90bba7c74943")  # 0.20.0: song translation lines one layer above the original (was 0.10.8); 0.34.4: 479 JP furigana \pos x move by at most ±2 px (reading ink centred); 0.34.5: furigana \pos y only, up by the two outlines (gap measured between outlines)
         count = itertools.count(1)
         def ids(prefix):
             return prefix + format(next(count), "020x")
@@ -249,7 +249,7 @@ class LanguageRules(unittest.TestCase):
         ass, _ = ep.build_export(name_format="label")
         ass.save(self.path / "merged.ass")
         data = (self.path / "merged.ass").read_bytes()
-        self.assertEqual(hashlib.sha256(data).hexdigest(), "11b7427e8572dc76fe05ee5885ab1db94cd04b9f27d0bd6b85ff39c16b3f9d09")  # 0.20.0: song translation lines one layer above the original (was 0.10.8); 0.34.4: 479 JP furigana \pos x move by at most ±2 px (reading ink centred)
+        self.assertEqual(hashlib.sha256(data).hexdigest(), "d80a9cd854bf61770b028298231333468a3bb74fe6520cbd18aa7733eb15866f")  # 0.20.0: song translation lines one layer above the original (was 0.10.8); 0.34.4: 479 JP furigana \pos x move by at most ±2 px (reading ink centred); 0.34.5: furigana \pos y only, up by the two outlines (gap measured between outlines)
         print(f"C3 soma: unchanged document apart from {linked} D1a speaker links "
               f"({len(doc.groups)} groups/{len(doc.members)} members); "
               f"merged export {len(data)} bytes, SHA256={hashlib.sha256(data).hexdigest()}")

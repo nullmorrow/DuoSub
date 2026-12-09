@@ -19,10 +19,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
-from ..ass.document import AssDocument, Event
-from ..ass.text import VisibleText
+from ..ass.document import AssDocument, Event, Style
+from ..ass.tags import FONT_TAGS
+from ..ass.text import VisibleText, tokenize
 from ..ruby.generate import RubyGenerator
-from ..ruby.measure import LineRequest, Measurer
+from ..ruby.measure import InkRequest, LineRequest, Measurer, style_reset
 from .transform import (LineTransform, Point, Quad, line_quad, line_quads, measurement_copy,
                         source_transform_tags, transform_of)
 
@@ -144,12 +145,26 @@ class Hit:
         return self.line.ids[self.char]
 
 
+@dataclass
+class InkGeometry:
+    alignment: int
+    positioned: bool
+    available: int
+    rect: Rect | None = None
+    end: Rect | None = None
+    move_delta: tuple[float, float] | None = None
+    widths: list[float] = field(default_factory=list)
+    # Per hard-break segment: does it hold a space? Without libunibreak, libass breaks only at spaces,
+    # so a long CJK segment without one runs off the screen instead of wrapping.
+    breakable: list[bool] = field(default_factory=list)
+
+
 class LayoutIndex:
     def __init__(self, ass: AssDocument, owners: Sequence[dict[str, Any]], *, measure_cache: Optional[Path] = None,
-                 video_height: Optional[int] = None, runner=None, renderer=None) -> None:
+                 video_height: Optional[int] = None, runner=None, renderer=None, ffmpeg: str = "ffmpeg") -> None:
         self.ass = ass
         self.owners = list(owners)
-        self.measurer = Measurer(ass, cache_path=measure_cache, runner=runner, renderer=renderer)
+        self.measurer = Measurer(ass, cache_path=measure_cache, runner=runner, renderer=renderer, ffmpeg=ffmpeg)
         self.gen = RubyGenerator(ass, self.measurer)
         self._geo: dict[int, LineGeom] = {}
         self.playres = ass.playres
@@ -199,6 +214,134 @@ class LayoutIndex:
                 self._geo[i] = LineGeom(i, o["member"], o["group"], o["kind"], ev.layer, Rect(x - w / 2, y - h, x + w / 2, y),
                                         ann=o.get("ann"), text=VisibleText(ev.text).text)
         return [self._geo[i] for i in indices if i in self._geo and self._geo[i].rect is not None]
+
+    def ink_geometry(self, indices: Sequence[int], *, bounds: bool, wrap: set[int],
+                     move_end: bool) -> dict[int, InkGeometry]:
+        """Batch static whole-event boxes and unwrapped hard-break widths for render checks."""
+        requests = []
+        results = {}
+        for i in indices:
+            ev = self.ass.events[i]
+            style = self.ass.style(ev.style) or self.ass.style("Default") or Style.new(ev.style)
+            tokens = tokenize(ev.text)
+            an = style.alignment
+            xy = end = org = None
+            wrap_style = int(self.ass.info("WrapStyle") or 0)
+            available = max(1, self.playres[0] - (ev.margin_l or int(style.num("MarginL")))
+                            - (ev.margin_r or int(style.num("MarginR"))))
+            state, segment, segments, parts = [], [], [], []
+            plain, plains = [], []
+            font_extent = style.fontsize * max(style.scale_x, style.scale_y) / 100
+            sizes, scales = [style.fontsize], [style.scale_x, style.scale_y]
+            alignments = {1: 1, 2: 2, 3: 3, 5: 7, 6: 8, 7: 9, 9: 4, 10: 5, 11: 6}
+            aligned = False
+            reset = style_reset(self.ass, style.name)
+            for token in tokens:
+                if token.kind == "tags":
+                    layout, ink = [], []
+                    for tag in token.tags:
+                        name = tag.name
+                        if name in ("an", "a") and not aligned:
+                            value = int(tag.num() or 0)
+                            mapped = value if name == "an" else alignments.get(value, 0)
+                            if 1 <= mapped <= 9:
+                                an, aligned = mapped, True
+                        elif name in ("pos", "move", "org"):
+                            args = tag.float_args() or []
+                            length = 4 if name == "move" else 2
+                            if len(args) >= length and all(math.isfinite(v) for v in args[:length]):
+                                if name == "org" and org is None:
+                                    org = tuple(args[:2])
+                                elif name != "org" and xy is None:
+                                    xy = tuple(args[:2])
+                                    end = tuple(args[2:4]) if name == "move" else None
+                        elif name == "q":
+                            if tag.num() in (0, 1, 2, 3):
+                                wrap_style = int(tag.num())
+                        elif name == "r":
+                            restored = self.ass.style(tag.arg.strip()) or style
+                            sizes.append(restored.fontsize)
+                            scales.extend((restored.scale_x, restored.scale_y))
+                            layout.append(reset(tag.arg.strip()))
+                            ink.append(reset(tag.arg.strip()) + rf"\frx0\fry0\fax0\fay0\frz{restored.num('Angle'):g}")
+                        elif name in FONT_TAGS:
+                            layout.append(tag.raw)
+                            ink.append(tag.raw)
+                            number = tag.num()
+                            if number is not None and math.isfinite(number):
+                                if name == "fs":
+                                    sizes.append(style.fontsize * (1 + abs(number) / 10)
+                                                 if tag.arg.startswith(("+", "-")) else number)
+                                elif name in ("fscx", "fscy"):
+                                    scales.append(number)
+                        elif name in ("fr", "frx", "fry", "frz", "fax", "fay", "p", "pbo"):
+                            ink.append(tag.raw)
+                    if layout:
+                        value = "{" + "".join(layout) + "}"
+                        state.append(value)
+                        segment.append(value)
+                    if ink:
+                        parts.append("{" + "".join(ink) + "}")
+                elif token.kind == "break":
+                    segments.append("".join(segment))
+                    plains.append("".join(plain))
+                    segment = list(state)
+                    plain = []
+                    parts.append(token.raw)
+                elif token.kind != "comment":
+                    parts.append(token.raw)
+                    if token.kind != "drawing":
+                        segment.append(" " if token.kind == "softbreak" else token.raw)
+                        plain.append(" " if token.kind == "softbreak" else token.raw)
+            segments.append("".join(segment))
+            plains.append("".join(plain))
+            font_extent = max(font_extent, max(sizes) * max(scales) / 100)
+            height = max(64, font_extent * 2.5)
+            y = (self.playres[1] - (ev.margin_v or int(style.num("MarginV"))),
+                 self.playres[1] / 2, ev.margin_v or int(style.num("MarginV")))[(an - 1) // 3]
+            anchor = xy or (self.measurer.anchor_x(style.name, an, ev.margin_l, ev.margin_r), y)
+            geom = InkGeometry(an, xy is not None, available)
+            results[i] = geom
+            if bounds:
+                # Preserve the real wrap width, but shift to the middle of a probe so
+                # ink beyond a screen edge remains measurable.
+                text = rf"{{\q{wrap_style}}}" + "".join(parts)
+                longest = max(map(len, VisibleText(ev.text, wrap_style=wrap_style).lines()), default=0)
+                extra_lines = math.ceil(longest * font_extent / available) if wrap_style != 2 else 1
+                extent = height * (len(segments) + ev.text.count(r"\n") + max(0, extra_lines - 1))
+                if style.num("Angle") or source_transform_tags(ev.text):
+                    extent = max(extent, font_extent * longest * 2)
+                origin = (org[0] - anchor[0], org[1] - anchor[1]) if org is not None else None
+                if origin is not None:
+                    extent += 4 * (abs(origin[0]) + abs(origin[1]))
+                request = InkRequest(style.name, text, an, available, extent, origin)
+                requests.append((i, "rect", anchor, request))
+                if move_end and end is not None:
+                    if org is None:
+                        geom.move_delta = end[0] - anchor[0], end[1] - anchor[1]
+                    else:
+                        origin = org[0] - end[0], org[1] - end[1]
+                        request = InkRequest(style.name, text, an, available,
+                                             extent + 4 * (abs(origin[0]) + abs(origin[1])), origin)
+                        requests.append((i, "end", end, request))
+            if i in wrap and wrap_style != 2:
+                geom.breakable = [" " in text or "\t" in text for text in plains]
+                for text in segments:
+                    # Angle belongs to the displayed event, not to line-breaking width.
+                    text = r"{\q2\frz0}" + text
+                    requests.append((i, "widths", (0, 0), InkRequest(style.name, text, 8, available, height)))
+        for (i, field, (x, y), _), box in zip(
+            requests, self.measurer.ink_boxes([request for i, field, anchor, request in requests]), strict=True
+        ):
+            geom = results[i]
+            if field == "widths":
+                geom.widths.append(box.width if box else 0)
+            elif box is not None:
+                setattr(geom, field, Rect(x + box.x0, y + box.y0, x + box.x1, y + box.y1))
+        for geom in results.values():
+            if geom.rect is not None and geom.move_delta is not None:
+                geom.end = geom.rect.moved(*geom.move_delta)
+        return results
 
     def precise_geometry(self, indices: Sequence[int]) -> list[LineGeom]:
         """Capture measured frames and origins even for untransformed lines."""
@@ -314,7 +457,6 @@ class LayoutIndex:
 
         A line positioned by its style is converted to the equivalent \\pos, so dragging it starts exactly where
         it is drawn."""
-        from ..ass.document import Style
         from ..ass.text import line_tag
 
         ev = self.ass.events[i]

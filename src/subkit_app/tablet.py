@@ -600,7 +600,9 @@ class TabletBackend(QObject):
                     members = s.doc.members_of(s.doc.group(gid), lane=lane)
                     if pos is not None and (type(pos) is not int or not members or not 0 <= pos <= len(visible_map(members[0])[0].text)):
                         raise ValueError("Invalid split cursor")
-                s.editor.split(gid, jp_at=args.get("jp_at"), cn_at=args.get("cn_at"))
+                cn_at = args.get("cn_at")
+                s.editor.split(gid, jp_at=args.get("jp_at"), cn_at=cn_at,
+                               translations="copy" if cn_at is None else None)
             elif op in ("merge", "merge_previous"):
                 prev, nxt = s.editor.neighbours(gid)
                 if (prev if op == "merge_previous" else nxt) is None:

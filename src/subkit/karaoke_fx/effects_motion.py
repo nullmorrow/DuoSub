@@ -5,7 +5,7 @@ import math
 import re
 from dataclasses import replace
 
-from .base import Effect, Parameter, color, emit_scaled, paint, position_at, rounded_ms, transform
+from .base import Effect, Parameter, color, emit_scaled, fills, paint, position_at, rounded_ms, transform
 
 
 def _origin(ms):
@@ -166,7 +166,7 @@ class MotionEffect(Effect):
             x0, y0 = position_at(ctx, g, entry)
             x1, y1 = position_at(ctx, g, arrival)
             ctx.emit(events, g, entry, arrival,
-                f"\\1c{color(ctx.style.get('SecondaryColour'))}\\fad({min(p['fade_in_ms'], arrival-entry)},0)",
+                f"{fills(ctx.style)[0]}\\fad({min(p['fade_in_ms'], arrival-entry)},0)",
                 position=_move(x0+dx, y0+dy, x1, y1, 0, arrival-entry))
         # Singing has no repeated entry fade or premature exit fade.
         ctx.emit(events, g, arrival, exit_start, paint(ctx, g, arrival))
@@ -180,7 +180,7 @@ class MotionEffect(Effect):
             x0, y0 = position_at(ctx, g, exit_start)
             x1, y1 = position_at(ctx, g, end)
             ctx.emit(events, g, exit_start, end,
-                     f"\\1c{color(ctx.style.get('PrimaryColour'))}\\fad(0,{end-exit_start})",
+                     f"{fills(ctx.style)[1]}\\fad(0,{end-exit_start})",
                      position=_move(x0, y0, x1+dx, y1+dy, 0, end-exit_start))
 
     def _particles(self, ctx, events):

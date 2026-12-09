@@ -6,7 +6,7 @@ import time
 import unittest
 import uuid
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -24,6 +24,8 @@ class SingleInstanceTests(unittest.TestCase):
 
     def setUp(self):
         self.name = "DuoSub-test-" + uuid.uuid4().hex
+        self.marker = self.name + "-projects"
+        self.enterContext(patch("subkit_app.single_instance.instance.marker_name", return_value=self.marker))
         self.server = SingleInstance(self.name)
         self.client = SingleInstance(self.name)
         self.addCleanup(self.server.deleteLater)
@@ -51,7 +53,7 @@ class SingleInstanceTests(unittest.TestCase):
         self.server.close()
         with patch.object(QLocalServer, "removeServer", wraps=QLocalServer.removeServer) as remove:
             self.assertTrue(self.client.acquire([]))
-            remove.assert_called_once_with(self.name)
+            self.assertEqual(remove.call_args_list, [call(self.name), call(self.marker)])
 
     def wait_until(self, condition):
         deadline = time.monotonic() + 2

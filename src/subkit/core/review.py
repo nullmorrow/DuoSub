@@ -20,13 +20,14 @@ from __future__ import annotations
 import json
 from contextlib import ExitStack
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 from ..languages import get_language, lane_label, language_name
 from ..model.document import Document, Group, Member
 from .readings import anchor_positions, display_annotations, pieces_of, visible_map
 from .display import DisplayRules, display_name, member_display_text
 from .replacements import replace_ass_text
+from .terms import Term, check_terms, term_issue_text
 
 RESPONSE_FORMAT = {
     "group": "g_…（组 ID，照抄）",
@@ -187,16 +188,29 @@ def group_record(doc: Document, g: Group, n: int, chars=None, *, pinyin_mode: st
 def build_packet(doc: Document, *, episode: str, orig_lang: str = "ja", trans_lang: str = "zh",
                  chars=None, kinds: tuple[str, ...] = ("dialogue", "song"),
                  pinyin_mode: str = "off", display: Optional[DisplayRules] = None,
-                 check_cancelled: Optional[Callable[[], None]] = None) -> tuple[str, str]:
-    """(markdown, jsonl) for all groups of the given kinds, in document order."""
+                 check_cancelled: Optional[Callable[[], None]] = None,
+                 terms: Sequence[Term] | None = None) -> tuple[str, str]:
+    """(markdown, jsonl) for the requested group kinds and any terminology issues."""
     if check_cancelled:
         check_cancelled()
+    display = display.for_document(doc) if display is not None else None
+    term_lines = []
+    term_notes = {}
+    if terms:
+        issues, _summaries = check_terms(terms, [(episode, doc)], check_cancelled=check_cancelled)
+        for issue in issues:
+            note = term_issue_text(issue)
+            term_lines.append(f"- #{issue['row']} · {issue['time']}：{note}")
+            term_notes.setdefault(issue["group"], []).append(note)
     recs = []
     for i, g in enumerate(doc.groups):
         if check_cancelled:
             check_cancelled()
-        if g.kind in kinds:
-            recs.append(group_record(doc, g, i + 1, chars, pinyin_mode=pinyin_mode, display=display))
+        if g.kind in kinds or g.id in term_notes:
+            record = group_record(doc, g, i + 1, chars, pinyin_mode=pinyin_mode, display=display)
+            if g.id in term_notes:
+                record.setdefault("notes", []).extend(term_notes[g.id])
+            recs.append(record)
     languages = {"original": orig_lang, "translation": trans_lang}
     md = [INSTRUCTIONS.format(episode=episode, orig_lang=language_name(orig_lang), trans_lang=language_name(trans_lang),
                               orig_label=lane_label("original", languages), trans_label=lane_label("translation", languages),
@@ -221,6 +235,8 @@ def build_packet(doc: Document, *, episode: str, orig_lang: str = "ja", trans_la
                      *(ch.persona.get(k, "") for k in ("self", "address", "catchphrases", "tone", "note_ja", "note_tr"))]
             md.append("| " + " | ".join(_cell(x) for x in cells) + " |")
         md.append("")
+    if term_lines:
+        md.extend(["## 待确认问题\n", *term_lines, ""])
     md.append("## 字幕\n")
     for r in recs:
         if check_cancelled:

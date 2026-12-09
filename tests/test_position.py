@@ -115,6 +115,12 @@ class PositionMath(unittest.TestCase):
         self.assertEqual(ch["move"], [780, 380, 820, 400, 20, 900])
         self.assertEqual(ch["raw"], r"\org(400,100)")
 
+    def test_side_already_at_margin_keeps_implicit_position(self):
+        for side, an, x in (("left", 1, 180), ("right", 3, 780)):
+            with self.subTest(side=side):
+                t = target(an=an, x=x)
+                self.assertEqual(preset_side([t], side, (960, 540)), {"m": {}})
+
     def test_restore_only_removes_position_overrides(self):
         overrides = {"an": 9, "pos": [100, 200], "move": [1, 2, 3, 4], "raw": r"\bord2", "fs": 90}
         t = target(overrides=overrides)
@@ -200,6 +206,46 @@ class PositionEdits(unittest.TestCase):
         for mid in members_before:
             self.assertEqual(self.doc.members[mid].runs, members_before[mid].runs)
 
+    def test_manual_vertical_marks_unchanged_target_and_undo_restores_previous_source(self):
+        cn = self.member("cn", lane="translation", gid="g")
+        jp = self.member("jp", gid="g")
+        self.ed.set_vertical(["g"], "alt", manual=False)
+        self.assertNotIn("pos_src", cn.extra)
+        self.assertNotIn("pos_src", jp.extra)
+        cn.extra["pos_src"] = "tool"
+        before = copy.deepcopy(self.doc.members)
+
+        result = self.ed.set_vertical(["g"], "alt", manual=True)
+        self.assertEqual((result.gids, result.members), (["g"], ["cn", "jp"]))
+        for m in (cn, jp):
+            self.assertEqual(m.extra["pos_src"], "manual")
+            self.assertEqual((m.role, m.style, m.overrides),
+                             (before[m.id].role, before[m.id].style, before[m.id].overrides))
+        self.assertEqual(len(self.ed.history.done), 2)
+        self.assertEqual(self.ed.set_vertical(["g"], "alt", manual=True).members, [])
+        self.assertEqual(len(self.ed.history.done), 2)
+        self.assertEqual(self.ed.history.undo().label, "底部第二人")
+        self.assertEqual(self.doc.members, before)
+        self.ed.history.redo()
+        self.assertTrue(all(m.extra["pos_src"] == "manual" for m in self.doc.members.values()))
+
+    def test_manual_overrides_mark_only_position_targets_in_the_same_step(self):
+        a, b, c = (self.member(mid) for mid in ("a", "b", "c"))
+        self.ed.set_overrides({"a": {"an": 7}}, manual=False)
+        self.assertNotIn("pos_src", a.extra)
+        before = copy.deepcopy(self.doc.members)
+        changes = {"a": {"an": 7}, "b": {"move": [1, 2, 3, 4]}, "c": {"raw": r"\frz15"}}
+        self.assertEqual(self.ed.set_overrides(changes, manual=True), ["a", "b", "c"])
+        self.assertEqual(a.overrides, before["a"].overrides)
+        self.assertEqual(b.overrides["move"], [1, 2, 3, 4])
+        self.assertEqual([m.extra.get("pos_src") for m in (a, b, c)], ["manual", "manual", None])
+        self.assertEqual(self.ed.set_overrides(changes, manual=True), [])
+        self.assertEqual(self.ed.set_overrides({"a": {}}, manual=True), [])
+        self.assertEqual(self.ed.set_overrides({}, manual=True), [])
+        self.assertEqual(len(self.ed.history.done), 2)
+        self.assertEqual(self.ed.history.undo().label, "位置")
+        self.assertEqual(self.doc.members, before)
+
     def test_source_event_tags_skip_even_if_runs_omit_them(self):
         for n, text in enumerate((r"{\pos(1,2)}H", r"H{\an7}", r"{\move(1,2,3,4)}H")):
             m = self.member(str(n), text)
@@ -207,7 +253,7 @@ class PositionEdits(unittest.TestCase):
             m.overrides = {"an": 2, "pos": [480, 380]}
             self.assertTrue(source_positioned(m, self.ed.sources))
         before = copy.deepcopy(self.doc.members)
-        result = self.ed.set_vertical([g.id for g in self.doc.groups])
+        result = self.ed.set_vertical([g.id for g in self.doc.groups], manual=True)
         self.assertEqual(len(result.skipped), 3)
         self.assertTrue(all(s.reason == "原字幕自带位置，不改位置" and s.member for s in result.skipped))
         self.assertEqual(self.doc.members, before)
@@ -220,7 +266,9 @@ class PositionEdits(unittest.TestCase):
         for kind in ("song", "sign", "info"):
             self.member("group_" + kind, kind=kind)
         before = copy.deepcopy(self.doc.members)
-        result = self.ed.set_vertical([g.id for g in self.doc.groups] + ["absent"], styles={"original/top": "Custom.Top"})
+        result = self.ed.set_vertical([g.id for g in self.doc.groups] + ["absent"],
+                                      styles={"original/top": "Custom.Top"}, manual=True)
+        self.assertEqual(m.extra["pos_src"], "manual")
         self.assertEqual(result.members, [m.id])
         self.assertEqual(len(result.skipped), 8)
         self.assertEqual(m.style, "Custom.Top")

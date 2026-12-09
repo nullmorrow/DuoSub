@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import colorsys
 
-from .base import Effect, Parameter, color, emit_scaled, paint, rounded_ms, transform
+from .base import Effect, Parameter, color, emit_scaled, fill_alphas, paint, rounded_ms, transform
 
 
 class BasicEffect(Effect):
@@ -12,6 +12,8 @@ class BasicEffect(Effect):
         events = []
         unsung = color(ctx.style.get("SecondaryColour"))
         sung = color(ctx.style.get("PrimaryColour"))
+        # Custom colours and the rainbow keep the sung alpha of the style.
+        unsung_alpha, sung_alpha = fill_alphas(ctx.style)
         for char_index, g in enumerate(ctx.glyphs):
             if not g.beats:
                 continue
@@ -24,7 +26,7 @@ class BasicEffect(Effect):
                 start = min(g.beats[0][1], start + char_index * p["stagger_ms"])
                 end = last + p["fade_out_ms"]
             fi, fo = min(p["fade_in_ms"], (end-start)//2), min(p["fade_out_ms"], (end-start)//2)
-            tags = (f"\\1c{unsung}" if self.name in ("color", "wipe") else paint(ctx, g, start))
+            tags = (f"\\1c{unsung}{unsung_alpha}" if self.name in ("color", "wipe") else paint(ctx, g, start))
             tags += f"\\fad({fi},{fo})"
             peaks = []
             glow_spans = []
@@ -43,7 +45,7 @@ class BasicEffect(Effect):
                     elif p["colors"]:
                         target = color(p["colors"][index % len(p["colors"] )])
                 if self.name == "color":
-                    tags += transform(t, t + duration, f"\\1c{target}")
+                    tags += transform(t, t + duration, f"\\1c{target}{sung_alpha}")
                 if self.name == "pop":
                     peak = max(1, min(100, duration//3))
                     peaks += [(a, 1, 1), (a+peak, p['scale']/100, p['scale']/100),
@@ -65,7 +67,7 @@ class BasicEffect(Effect):
                     edge = (f"{x0-pad:.2f},{y1+pad-(y1-y0+2*pad)*f:.2f},{x1+pad:.2f},{y1+pad:.2f}" if p["direction"] == "up" else
                             f"{x0-pad:.2f},{y0-pad:.2f},{x0-pad+(x1-x0+2*pad)*f:.2f},{y1+pad:.2f}")
                     if not wipe_tags:
-                        wipe_tags = f"\\1c{sung}\\clip({empty})"
+                        wipe_tags = f"\\1c{sung}{sung_alpha}\\clip({empty})"
                     origin = rounded_ms(min(b for _, b, _ in g.beats))
                     wipe_tags += transform(max(0, a-origin), max(1, z-origin), f"\\clip({edge})")
             if self.name == "glow":
@@ -82,7 +84,7 @@ class BasicEffect(Effect):
                              f"\\1c{color(p['glow_color'])}\\3c{color(p['glow_color'])}\\bord{p['glow_size']:g}"
                              f"\\blur{p['glow_size']:g}\\fad(50,50)", layer=layer-1)
             if self.name == "wipe":
-                tags = f"\\1c{unsung}\\fad({fi},{fo})"
+                tags = f"\\1c{unsung}{unsung_alpha}\\fad({fi},{fo})"
                 origin = rounded_ms(min(a for _, a, _ in g.beats))
                 wipe_tags += f"\\fade(255,0,255,{rounded_ms(start)-origin},{rounded_ms(start)+fi-origin},{rounded_ms(end)-fo-origin},{rounded_ms(end)-origin})"
                 ctx.emit(events, g, origin, end, wipe_tags, layer=layer+1)

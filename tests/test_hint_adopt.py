@@ -5,6 +5,7 @@ import copy
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -56,13 +57,61 @@ class HintAdoptTests(unittest.TestCase):
         suggested = self.stable(curve, (3200, 5000), lead_in_ms=400, previous=(2000, 3000))
         self.assertEqual(suggested, (3080, 5160))
 
-    def test_valley_that_would_expose_a_lower_dip_abstains(self):
+    def test_valley_that_would_expose_a_lower_dip_converges_to_the_lower_dip(self):
         curve = np.zeros(800, np.float32)
         curve[270:520], curve[370], curve[345] = .5, .2, .1
         self.assertEqual(at.hint_speech_edges(curve, 3500, 5500, lead_in_ms=400,
                                             lead_out_ms=160, previous=(2000, 3000))[0], 3700)
+        self.assertEqual(self.stable(curve, (3500, 5500), lead_in_ms=400, previous=(2000, 3000)),
+                         (3050, 5360))
+
+    def test_one_round_preserves_old_drift_abstention(self):
+        curve = np.zeros(800, np.float32)
+        curve[270:520], curve[370], curve[345] = .5, .2, .1
         self.assertIsNone(at.suggest_group_times(curve, 3500, 5500, lead_in_ms=400,
-                                                lead_out_ms=160, previous=(2000, 3000)))
+                                                lead_out_ms=160, previous=(2000, 3000), rounds=1))
+
+    def test_lower_dips_require_multiple_extra_rounds(self):
+        curve = np.zeros(800, np.float32)
+        curve[270:520], curve[370], curve[345], curve[320] = .5, .2, .1, .05
+        options = dict(lead_in_ms=400, lead_out_ms=160, previous=(2000, 3000))
+        self.assertIsNone(at.suggest_group_times(curve, 3500, 5500, rounds=2, **options))
+        self.assertEqual(self.stable(curve, (3500, 5500), rounds=3, **options), (3000, 5360))
+
+    def test_two_state_cycle_abstains(self):
+        curve = np.zeros(600, np.float32)
+        curve[88:132] = .45
+        with patch.object(at, "hint_speech_edges", wraps=at.hint_speech_edges) as search:
+            self.assertIsNone(at.suggest_group_times(
+                curve, 940, 1160, lead_out_ms=500, previous=(0, 930), following=(1040, 2360)))
+        self.assertEqual([c.args[1:] for c in search.call_args_list],
+                         [(940, 1160), (1050, 1160), (930, 1160)])
+
+    def test_suggestion_that_vanishes_after_drift_abstains(self):
+        curve = np.zeros(600, np.float32)
+        curve[154:228], curve[278], curve[279:386] = .55, .55, .2
+        with patch.object(at, "hint_speech_edges", wraps=at.hint_speech_edges) as search:
+            self.assertIsNone(at.suggest_group_times(
+                curve, 2770, 3390, lead_in_ms=100, lead_out_ms=300, following=(3767, 4590)))
+        self.assertEqual([c.args[1:] for c in search.call_args_list],
+                         [(2770, 3390), (2680, 3090), (2680, 2790)])
+
+    def test_refinement_leaves_an_absent_side_unsuggested_only_if_it_never_moved(self):
+        curve = np.zeros(600, np.float32)
+        curve[130:500], curve[355] = .5, .1
+        options = dict(lead_in_ms=100, lead_out_ms=400, following=(4150, 6000))
+        self.assertEqual(at.suggest_group_times(curve, 1200, 3500, runs=[(None, 3300)], **options),
+                         (None, 3950))
+        self.assertEqual(self.stable(curve, (1200, 3950), **options), (1200, 3950))
+
+    def test_refinement_returns_start_that_appears_after_adopting_end(self):
+        curve = np.zeros(600, np.float32)
+        curve[274:312], curve[122:199] = .55, .15
+        options = dict(lead_in_ms=400, lead_out_ms=0, following=(3359, 3930))
+        self.assertEqual(at.hint_speech_edges(curve, 850, 2730, **options), (None, 3120))
+        self.assertEqual(at.hint_speech_edges(curve, 850, 3120, **options), (1220, 3120))
+        self.assertEqual(self.stable(curve, (850, 2730), **options), (820, 3120))
+        self.assertEqual(at.suggest_group_times(curve, 820, 3120, **options), (820, 3120))
 
     def test_one_sided_suggestion(self):
         curve = np.zeros(800, np.float32)

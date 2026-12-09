@@ -9,7 +9,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLineEdit
 from subkit.ass import AssDocument, Event
 from subkit.core.stepping import fully_visible_time
-from subkit.model.document import Member, Run
+from subkit.model.document import Group, Member, Run
 
 
 class StepTiming(unittest.TestCase):
@@ -176,11 +176,119 @@ class StepPlaybackUI(unittest.TestCase):
         self.assertEqual(w._stop_at, 4.35)
         w._on_time(4.4)
         self.assertEqual(w.current_gid, 'early')
-        w.player.time = 10
+        w.player.time = 10                                   # past the last group: play the rest of the video
+        w.player.paused = True
         calls = w.player.play.call_count
         w._space()
-        self.assertEqual(w.player.play.call_count, calls)
-        self.assertEqual(w.statusBar().currentMessage(), '已经是最后一组')
+        self.assertEqual(w.player.play.call_count, calls + 1)
+        self.assertFalse(w.player.paused)
+        self.assertIsNone(w._stop_at)
+        self.assertIsNone(w._step_select_gid)
+        self.assertEqual(w.statusBar().currentMessage(), '后面没有字幕了，播放到结尾')
+        w._on_time(1000)
+        self.assertFalse(w.player.paused)
+
+    def test_hidden_and_empty_groups_never_pause_the_picture(self):
+        # 巌窟王 EP01 3:21: a hidden 「♩～」 group paused step playback on a picture without subtitles
+        self.group('a', start=1000)
+        self.group('hidden', text='♩～', start=3500)
+        self.group('blank', text=r'{\fad(200,0)}', start=4200)
+        self.group('drawing', text=r'{\p1}m 0 0 l 10 0 l 10 10{\p0}', start=4600)
+        self.group('b', start=7000)
+        self.doc.group('hidden').flags.append('hidden')
+        w = self.window
+        w.select_group('a')
+        w.player.time = 2.96
+        w._space()
+        self.assertEqual(w._step_select_gid, 'b')            # straight past the hidden / empty groups
+        self.assertEqual(w._stop_at, 7.0)
+        w.player.paused = True
+        w.player.time = 10                                   # after b: hidden groups don't count as "later"
+        self.group('hidden_late', text='♩～', start=12000)
+        self.doc.group('hidden_late').flags.append('hidden')
+        w._space()
+        self.assertIsNone(w._stop_at)
+        self.assertFalse(w.player.paused)
+
+    def test_preview_decides_which_groups_show_text(self):
+        self.group('a', start=1000)
+        self.group('b', start=4000)
+        self.group('c', start=7000)
+        w = self.window
+        w.watch.ass = AssDocument()
+        w.watch.ass.events = [Event(start=100, end=300, text='a'), Event(start=400, end=600, text=r'{\p1}m 0 0{\p0}'),
+                              Event(start=700, end=900, text='c')]
+        w.watch.owners = [{'group': 'a'}, {'group': 'b'}, {'group': 'c'}]
+        w.select_group('a')
+        w.player.time = 2.96
+        w._space()
+        self.assertEqual(w._step_select_gid, 'c')            # b renders only a drawing in the preview
+
+    def test_left_between_groups_replays_the_group_just_played(self):
+        self.group('z', start=0)
+        self.group('a', start=3000)
+        self.group('b', start=8000)
+        w = self.window
+        w.select_group('a')
+        w.player.time = 4.96                                 # paused on a's last frame: ← is still the group before
+        w._play_neighbour(-1)
+        self.assertEqual(w.current_gid, 'z')
+        w.select_group('a')
+        w.player.paused, w.player.time = True, 4.96
+        w._space()                                           # Space after a: on towards b
+        self.assertEqual(w._step_select_gid, 'b')
+        for t in (5.2, 7.5):
+            with self.subTest(t=t):
+                w.player.time = t
+                w.player.seek.reset_mock()
+                w._play_neighbour(-1)                        # same as S: replay a, hold it selected
+                self.assertEqual(w.current_gid, 'a')
+                self.assertEqual(w.player.seek.call_args.args, (3.0,))
+                self.assertEqual((w._stop_at, w._group_playback_gid), (4.96, 'a'))
+                self.assertIsNone(w._step_select_gid)
+                w._step_select_gid = 'b'                     # back in the gap, heading for b
+        w._step_select_gid = None
+        w.player.time = 8.5                                  # inside b (not reached by stepping): the old rule
+        w._play_neighbour(-1)
+        self.assertEqual(w.current_gid, 'z')
+        w.act_step_playback.setChecked(False)                # without step playback ← is unchanged
+        w.select_group('a')
+        w.player.time = 5.2
+        w._play_neighbour(-1)
+        self.assertEqual(w.current_gid, 'z')
+
+    def test_neighbours_pass_an_emptied_hidden_group(self):
+        # 巌窟王 E05 row 98: an emptied, hidden group (no lines, so no time: 0:00) between two lines — ← from the
+        # line after it selected it and played from the start of the episode
+        self.group('a', start=290000)
+        self.doc.groups.append(Group('empty', 'dialogue', []))
+        self.doc.group('empty').flags.append('hidden')
+        self.group('b', start=295000)
+        self.group('blank', text='', start=297000)
+        self.group('c', start=300000)
+        w = self.window
+        for step in (False, True):
+            with self.subTest(step_playback=step):
+                w.act_step_playback.setChecked(step)
+                w.select_group('b')
+                w.player.paused, w.player.time = True, 295.0
+                w.player.seek.reset_mock()
+                w._play_neighbour(-1)
+                self.assertEqual(w.current_gid, 'a')
+                self.assertEqual(w.player.seek.call_args.args, (289.5,))
+                w._play_neighbour(+1)
+                self.assertEqual(w.current_gid, 'b')
+                w._play_neighbour(+1)                        # past the blank group as well
+                self.assertEqual(w.current_gid, 'c')
+        # the emptied group itself (clicked in the list, PgUp / PgDown, R) never moves the video to 0:00
+        w.player.seek.reset_mock()
+        w.select_group('empty', seek=True)
+        w._key_r()
+        w.player.seek.assert_not_called()
+        self.assertEqual(w.statusBar().currentMessage(), '这一组是空的，没有可播放的时间')
+        w.select_group('a')
+        w.confirm_next()                                     # ✓ 确认并下一组 skips it too
+        self.assertEqual(w.current_gid, 'b')
 
     def test_containment_threshold_selected_preferred_other_group(self):
         self.group('a', start=1000)

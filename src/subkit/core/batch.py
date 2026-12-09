@@ -16,6 +16,7 @@ from .. import proc
 from ..local_paths import local_value
 from ..audio import AudioFeatures, load_features
 from ..autotime import SNAP_LEAD_IN_MS, SNAP_LEAD_OUT_MS, _snap_activity, suggest_group_times
+from ..flicker import flicker_limit_ms
 from .fontcheck import DEFAULT_FONT_LIBRARY, FontLibrary, font_runs, _family_key
 from ..ass.document import AssDocument
 from ..ass.text import plain_text
@@ -331,6 +332,7 @@ def adopt_suggestions(editor: Editor, features: AudioFeatures, options: BatchOpt
     groups = sorted((g for g in doc.groups if "hidden" not in g.flags and g.kind in ("dialogue", "song") and g.members),
                     key=doc.group_time)
     activity = features.snap_activity if features.snap_activity is not None else _snap_activity(features)
+    limit_ms = flicker_limit_ms()  # Headless adoption uses the fallback frame rate.
     changed = 0
 
     def apply(tx):
@@ -345,7 +347,8 @@ def adopt_suggestions(editor: Editor, features: AudioFeatures, options: BatchOpt
             suggestion = suggest_group_times(activity, start, end,
                 lead_in_ms=options.lead_in_ms, lead_out_ms=options.lead_out_ms,
                 previous=doc.group_time(groups[i - 1]) if i else None,
-                following=doc.group_time(groups[i + 1]) if i + 1 < len(groups) else None)
+                following=doc.group_time(groups[i + 1]) if i + 1 < len(groups) else None,
+                flicker_limit_ms=limit_ms)
             if suggestion is None:
                 continue
             a, b = suggestion
@@ -493,7 +496,8 @@ def _subset_document(doc: AssDocument, excluded: set[str]) -> AssDocument:
     return copy
 
 
-def embed_fonts(path: Path, sources: list[AssDocument], executable: Path, result: EpisodeResult) -> None:
+def embed_fonts(path: Path, sources: list[AssDocument], executable: Path, result: EpisodeResult,
+                *, strict: bool = False, scratch: Optional[Path] = None) -> None:
     """Subset all output fonts first, then carry unmatched source subsets with gap reports."""
     executable = Path(executable)
     database = executable.parent if (executable.parent / "fonts.json").is_file() else DEFAULT_FONT_LIBRARY.parent
@@ -510,7 +514,7 @@ def embed_fonts(path: Path, sources: list[AssDocument], executable: Path, result
         usage.styles = list(plain.style_map().values())
         requested = {s.fontname for s in usage.styles}
         requested.update(n for ev in usage.dialogues() for n, _ in font_runs(ev, usage) if n)
-        root = Path(tempfile.mkdtemp(prefix="assfonts_batch_", dir=os.environ.get("TEMP")))
+        root = Path(tempfile.mkdtemp(prefix="assfonts_batch_", dir=scratch or os.environ.get("TEMP")))
         staged = root / path.name
         embedded = []
         retry_limit = len({_family_key(n) for n in requested}) + 1
@@ -600,6 +604,8 @@ def embed_fonts(path: Path, sources: list[AssDocument], executable: Path, result
         result.fonts_recovered = recovered
         result.warnings.extend(gaps)
     except Exception as exc:
+        if strict:
+            raise ValueError(f"assfonts 未完成：{exc}") from exc
         result.warnings.append(f"assfonts 未完成，保留普通导出：{exc}")
         result.fonts_missing = {name: library.lookup(name) for name in missing.values()}
         logs.append(str(exc))

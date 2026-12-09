@@ -4,7 +4,7 @@ from __future__ import annotations
 from subkit.core import karaoke
 from subkit.core.readings import visible_map
 from subkit.core.songs import song_span
-from . import cache, dialogue, song, worker
+from . import cache, dialogue, song, tokens, worker
 
 
 def line_signature(doc, mid):
@@ -65,26 +65,34 @@ def build_song_request(doc, gid, *, video, audio_track, cache_dir, options):
     return request, {"requested_ids": requested, "signatures": signatures}
 
 
-def build_dialogue_request(doc, *, video, audio_track, cache_dir):
+def build_dialogue_request(doc, *, video, audio_track, cache_dir, options=None):
     """All visible Japanese original dialogue rows, using group time windows."""
-    lines, members, signatures = [], {}, {}
+    candidates = []
     for group in doc.groups:
         if group.kind != "dialogue" or "hidden" in group.flags:
             continue
         for member in doc.members_of(group):
             if (member.lane != "original" or member.lang != "ja"
-                    or member.role == "comment" or member.source_kind == "Comment"
-                    or not visible_map(member)[0].text.strip()):
+                    or member.role == "comment" or member.source_kind == "Comment"):
                 continue
-            kana, signature = dialogue.spoken_kana(doc, member)
-            if not kana:
-                continue
-            start, end = doc.group_time(group)
-            lines.append(dialogue.DialogueLine(group.id, member.id, start, end, kana, signature))
-            members.setdefault(group.id, []).append(member.id)
-            signatures[member.id] = signature
+            text = visible_map(member)[0].text
+            if text.strip():
+                candidates.append((group, member, text))
+
+    texts = list(dict.fromkeys(text for _, _, text in candidates))
+    particles = dict(zip(texts, tokens.particle_positions_many(texts)))
+    lines, members, signatures = [], {}, {}
+    for group, member, text in candidates:
+        kana, signature = dialogue.spoken_kana(doc, member, particles=particles[text])
+        if not kana:
+            continue
+        start, end = doc.group_time(group)
+        lines.append(dialogue.DialogueLine(group.id, member.id, start, end, kana, signature))
+        members.setdefault(group.id, []).append(member.id)
+        signatures[member.id] = signature
     lines.sort(key=lambda line: (line.start, line.end))
     if not lines:
         raise ValueError("这一集没有可对齐的日文台词")
-    return (worker.Request(str(video), audio_track, None, str(cache_dir), lines, {}, kind="dialogue"),
+    options = {} if options is None else dict(options)
+    return (worker.Request(str(video), audio_track, None, str(cache_dir), lines, options, kind="dialogue"),
             {"members": members, "signatures": signatures})

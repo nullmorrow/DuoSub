@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
+from pathlib import Path
 import re
 import unicodedata
 
@@ -22,6 +23,7 @@ from ..ass.text import tokenize
 from ..languages import get_language
 from ..model.document import Member, Run
 from ..textutil import is_kana, is_kanji, normalize_halfwidth_kana
+from .render_origin import source_id
 from .replacements import ReplacementRule, frozen_rules, replace_ass_text
 
 PERIODS = "。｡"
@@ -33,6 +35,9 @@ TILDES = "~～〜∼"
 DASHES = "-–—―─━‐‒－ー"
 ELLIPSIS_PATTERN = r"(?:…+|[.．。・･]{3,})+"
 ZH_SCOPE_DEFAULTS = dict(dialogue=True, song=True, sign=True, gloss=True, gloss_ja=False, raw=False)
+# What Chinese text is before a Traditional display: "auto" tells each source and line apart (already Traditional
+# keeps its characters), "traditional" takes all as Traditional, "simplified" converts all (as before 0.34.5).
+ZH_TRADITIONAL_FROM = ("auto", "traditional", "simplified")
 
 MERGE_KINDS = (("dialogue", "对白"), ("song", "歌词"), ("other", "屏幕字等"))
 
@@ -127,6 +132,9 @@ class DisplayRules:
 
     zh_scope: dict[str, bool] = field(default_factory=lambda: dict(ZH_SCOPE_DEFAULTS))
     replacements: tuple[ReplacementRule, ...] = ()
+    zh_traditional_from: str = "auto"
+    # for_document: script of each Chinese source ("" = all Chinese lines of the document), zh-Hans | zh-Hant
+    zh_context: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         self.zh_scope = {key: bool(self.zh_scope.get(key, default)) for key, default in ZH_SCOPE_DEFAULTS.items()}
@@ -136,6 +144,9 @@ class DisplayRules:
         if self.zh_script not in ("off", "simplified", "traditional"):
             self.zh_script = "off"
         self.zh_traditional_enabled = self.zh_script == "traditional"
+        if self.zh_traditional_from not in ZH_TRADITIONAL_FROM:
+            self.zh_traditional_from = "auto"
+        self.zh_context = tuple(self.zh_context)
 
     @classmethod
     def from_settings(cls, settings: dict) -> "DisplayRules":
@@ -151,7 +162,14 @@ class DisplayRules:
                    variant if variant in ("tw", "hk", "std") else "tw", bool(zh.get("phrases", False)), enabled,
                    tuple((lane, rule) for lane in ("translation", "original")
                          if (rule := PunctuationRules.from_settings(d.get("punctuation", {}).get(lane, {}))).active),
-                   zh_script=direction, zh_scope=d.get("zh_scope", {}), replacements=d.get("replacements", ()))
+                   zh_script=direction, zh_scope=d.get("zh_scope", {}), replacements=d.get("replacements", ()),
+                   zh_traditional_from=zh.get("from", "auto"))
+
+    def for_document(self, doc) -> "DisplayRules":
+        """These rules knowing which of the document's Chinese sources already are Traditional."""
+        if self.direction != "traditional" or self.zh_traditional_from != "auto":
+            return self
+        return replace(self, zh_context=document_scripts(doc))
 
     @property
     def active(self) -> bool:
@@ -197,6 +215,34 @@ class DisplayRules:
         """Compatibility alias for callers using the former one-way rule."""
         return self.converted_for(m)
 
+    def context_script(self, m: Member) -> str:
+        """The script around a line: its source's (for_document), else the document's, else its language tag."""
+        context = dict(self.zh_context)
+        return (context.get(source_id(m) or "") or context.get("")
+                or ("zh-Hant" if get_language(m.lang).code == "zh-Hant" else "zh-Hans"))
+
+    def stored_script(self, m: Member) -> str:
+        """zh-Hans or zh-Hant: what the Chinese line is written in, by its own characters or else its context."""
+        return text_script(line_text(m)) or self.context_script(m)
+
+    def keeps_text(self, text: str, script: str | None = None) -> bool:
+        """Traditional display of text that already is Traditional: only its definite Simplified characters change.
+
+        ``script`` is the surrounding text's script, for text whose own characters cannot tell."""
+        if self.direction != "traditional" or self.zh_traditional_from == "simplified":
+            return False
+        return self.zh_traditional_from == "traditional" or (text_script(text) or script) == "zh-Hant"
+
+    def keeps_glyphs(self, m: Member) -> bool:
+        """A converted Chinese line that already is Traditional keeps its own characters (no regional variants)."""
+        return self.converted_for(m) and self.keeps_text(line_text(m), self.context_script(m))
+
+    def gloss_keeps(self, m: Member, note: str) -> bool:
+        """A gloss note follows its Chinese line; on a Japanese line, its own characters or the document decide."""
+        if get_language(m.lang).code.startswith("zh"):
+            return self.keeps_text(line_text(m), self.context_script(m))
+        return self.keeps_text(note, dict(self.zh_context).get(""))
+
     @property
     def script_label(self) -> str:
         return {"off": "原样（不转换）", "simplified": "显示为简体", "traditional": "显示为繁体"}[self.direction]
@@ -210,9 +256,12 @@ class DisplayRules:
     def traditional_label(self) -> str:
         return {"tw": "台湾用字", "hk": "香港用字", "std": "标准繁体"}[self.zh_traditional_variant]
 
-    def convert(self, text: str) -> str:
+    def convert(self, text: str, keep: bool = False) -> str:
+        """``keep``: the text already is Traditional (keeps_text); only definite Simplified characters change."""
         if self.direction == "off":
             return text
+        if keep and self.direction == "traditional":
+            return self._keep_traditional(text)
         if self.direction == "simplified":
             config = "tw2sp" if self.zh_traditional_variant == "tw" and self.zh_traditional_phrases else self.glyph_config
             return _converter(config).convert(text)
@@ -225,6 +274,28 @@ class DisplayRules:
             converted = _converter({"hk": "s2hk", "std": "s2t"}[self.zh_traditional_variant]).convert(converted)
         return converted
 
+    def _keep_traditional(self, text: str) -> str:
+        """Text that already is Traditional: only its Simplified words change, character for character.
+
+        A word grows from a definite Simplified character over neighbours the conversion changes (这里 → 這裡),
+        never over an only-Traditional one, so 這裏 癡 臺 and words without a Simplified character stay."""
+        simplified, traditional = _script_chars()
+        if not any(ch in simplified for ch in text):
+            return text
+        glyphs = _converter(self.glyph_config)
+        full = self.convert(text)
+        if len(full) != len(text):
+            full = glyphs.convert(text)
+        if len(full) != len(text):
+            return "".join(new if ch in simplified and len(new := glyphs.convert(ch)) == 1 else ch for ch in text)
+        take = [ch in simplified for ch in text]
+        joins = [old != new and old not in traditional for old, new in zip(text, full)]
+        for i in range(1, len(text)):                    # rightwards from each Simplified character
+            take[i] = take[i] or (joins[i] and take[i - 1])
+        for i in range(len(text) - 2, -1, -1):           # and leftwards
+            take[i] = take[i] or (joins[i] and take[i + 1])
+        return "".join(new if t else old for old, new, t in zip(text, full, take))
+
 
 @lru_cache(maxsize=8)
 def _converter(config: str):
@@ -233,19 +304,93 @@ def _converter(config: str):
     return OpenCC(config)
 
 
-def display_text(text: str, rules: DisplayRules) -> tuple[str, list[int]]:
+def _opencc_table(path: Path) -> dict[str, list[str]]:
+    out = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if "\t" in line:
+            key, forms = line.split("\t", 1)
+            out[key] = forms.split()
+    return out
+
+
+def _in_big5(ch: str) -> bool:
+    try:
+        ch.encode("cp950")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+@lru_cache(maxsize=1)
+def _script_chars() -> tuple[frozenset[str], frozenset[str]]:
+    """(definitely Simplified, only Traditional) characters, from OpenCC's character tables.
+
+    A Simplified character must have no Traditional use: not its own Traditional form, not a Traditional or a
+    Taiwan/Hong Kong form in OpenCC, not in Big5.  So 霉 雇 栖 并 痴 麽 count as neither and are never changed
+    in text that already is Traditional.  Without the tables: a few dozen common characters."""
+    try:
+        import opencc
+
+        folder = Path(opencc.__file__).parent / "dictionary"
+        st = _opencc_table(folder / "STCharacters.txt")
+        ts = _opencc_table(folder / "TSCharacters.txt")
+        regional = {ch for name in ("TWVariants.txt", "HKVariants.txt")
+                    for forms in _opencc_table(folder / name).values() for ch in forms}
+    except (ImportError, OSError):
+        from ..sources.cn import _SIMP, _TRAD
+
+        return frozenset(_SIMP) - frozenset(_TRAD), frozenset(_TRAD) - frozenset(_SIMP)
+    simplified = {ch for ch, forms in st.items() if len(ch) == 1 and ch not in forms}
+    traditional = {ch for ch, forms in ts.items() if len(ch) == 1 and ch not in forms} - simplified
+    return (frozenset(ch for ch in simplified - set(ts) - regional if not _in_big5(ch)), frozenset(traditional))
+
+
+@lru_cache(maxsize=16384)
+def _script_counts(text: str) -> tuple[int, int]:
+    simplified, traditional = _script_chars()
+    return sum(ch in simplified for ch in text), sum(ch in traditional for ch in text)
+
+
+def text_script(text: str) -> str | None:
+    """zh-Hans / zh-Hant when the text's definite Simplified or only-Traditional characters prevail, else None."""
+    s, t = _script_counts(text)
+    return "zh-Hans" if s > t else "zh-Hant" if t > s else None
+
+
+def line_text(m: Member) -> str:
+    return "".join(r.text for r in m.runs if r.kind != "tag")
+
+
+def document_scripts(doc) -> tuple[tuple[str, str], ...]:
+    """Script of each Chinese source of a document ("" = all its Chinese lines), by the prevailing characters."""
+    totals: dict[str, list[int]] = {}
+    for m in doc.members.values():
+        if m.role == "comment" or not get_language(m.lang).code.startswith("zh"):
+            continue
+        s, t = _script_counts(line_text(m))
+        for key in {source_id(m) or "", ""}:
+            total = totals.setdefault(key, [0, 0])
+            total[0] += s
+            total[1] += t
+    return tuple(sorted((key, "zh-Hant" if t > s else "zh-Hans") for key, (s, t) in totals.items() if s != t))
+
+
+def display_text(text: str, rules: DisplayRules, keep: bool = False) -> tuple[str, list[int]]:
     """Convert visible tokens only, with original-visible → displayed-visible boundaries.
 
     Equal-length glyph changes keep exact positions. Phrase expansions/contractions
     share their displayed span between the original characters without changing anchors.
+    ``keep`` (DisplayRules.keeps_glyphs): already Traditional, characters change one for one.
     """
     out, bounds = [], [0]
     displayed = 0
+    keep = keep and rules.direction == "traditional"
     for tok in tokenize(text):
-        converted = rules.convert(tok.raw) if tok.kind == "text" and (not tok.protected or rules.zh_scope["raw"]) else tok.raw
+        converted = (rules.convert(tok.raw, keep) if tok.kind == "text" and (not tok.protected or rules.zh_scope["raw"])
+                     else tok.raw)
         out.append(converted)
         if tok.kind == "text":
-            if tok.protected and not rules.zh_scope["raw"]:
+            if keep or (tok.protected and not rules.zh_scope["raw"]):
                 bounds.extend(displayed + i for i in range(1, len(tok.raw) + 1))
                 displayed += len(tok.raw)
                 continue
@@ -280,7 +425,7 @@ def member_display_text(m: Member, rules: DisplayRules) -> tuple[str, list[int]]
     result = replace_ass_text(m.text, rules.replacements, lane=m.lane)
     text, bounds = result.text, result.bounds
     if rules.converted_for(m):
-        text, converted = display_text(text, rules)
+        text, converted = display_text(text, rules, rules.keeps_glyphs(m))
         bounds = [converted[i] for i in bounds]
     return text, bounds
 
@@ -706,7 +851,7 @@ def display_name(m: Member, rules: DisplayRules, chars=None, format: str = "full
             return form.compose(format)
         if ch is not None and ch.name_form(m.lang) is None:
             return name
-    return rules.convert(name)
+    return rules.convert(name, rules.keeps_text(name, rules.context_script(m)))
 
 
 def hidden_positions(m: Member, rules: DisplayRules) -> set[tuple[int, int]]:

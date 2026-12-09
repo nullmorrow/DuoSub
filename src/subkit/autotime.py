@@ -14,6 +14,7 @@ from typing import Callable, Iterable
 import numpy as np
 
 from .audio import AudioFeatures, BAND_EDGES_HZ, HOP_MS
+from .flicker import is_flicker_gap
 
 METHODS = ("shift", "piecewise", "piecewise_rate")
 MAX_RATE_DELTA = 0.05
@@ -572,19 +573,36 @@ def calibrate_manual_hint_padding(inputs, habit: tuple[int, int]) -> HintCalibra
                            result.onset_samples, result.offset_samples)
 
 
+def close_flicker_gaps(suggested: tuple[int | None, int | None], *,
+                       previous: tuple[int, int] | None = None,
+                       following: tuple[int, int] | None = None,
+                       flicker_limit_ms: float | None = None) -> tuple[int | None, int | None]:
+    """Make a suggested edge touch the neighbour when the displayed gap would be under the limit."""
+    start, end = suggested
+    if start is not None and previous is not None and is_flicker_gap(previous[1], start, flicker_limit_ms):
+        start = previous[1]
+    if end is not None and following is not None and is_flicker_gap(end, following[0], flicker_limit_ms):
+        end = following[0]
+    return start, end
+
+
 def clamp_suggested_times(suggested: tuple[int | None, int | None], current: tuple[int, int], *,
                           previous: tuple[int, int] | None = None,
-                          following: tuple[int, int] | None = None) -> tuple[int | None, int | None] | None:
+                          following: tuple[int, int] | None = None,
+                          flicker_limit_ms: float | None = None) -> tuple[int | None, int | None] | None:
     """Clamp to neighbours' current times, allowing pre-existing overlaps.
 
     Neighbours are the adjacent dialogue/song groups in chronological order.
-    An overlap exempts only that side. Touching is allowed; empty spans abstain.
+    An overlap exempts only that side from clamping. With flicker_limit_ms,
+    close short displayed gaps to either neighbour. Empty spans abstain.
     """
     start, end = suggested
     if start is not None and previous is not None and not (previous[0] < current[1] and current[0] < previous[1]):
         start = max(start, previous[1])
     if end is not None and following is not None and not (following[0] < current[1] and current[0] < following[1]):
         end = min(end, following[0])
+    start, end = close_flicker_gaps((start, end), previous=previous, following=following,
+                                    flicker_limit_ms=flicker_limit_ms)
     effective_start = current[0] if start is None else start
     effective_end = current[1] if end is None else end
     return (start, end) if (start is not None or end is not None) and effective_end > effective_start else None
@@ -594,8 +612,16 @@ def suggest_group_times(activity, start: int, end: int, *,
                         lead_in_ms: int = SNAP_LEAD_IN_MS, lead_out_ms: int = SNAP_LEAD_OUT_MS,
                         previous: tuple[int, int] | None = None,
                         following: tuple[int, int] | None = None, runs=None,
-                        search_ms: int = HINT_SEARCH_MS) -> tuple[int | None, int | None] | None:
-    """Suggest padded, neighbour-safe edges; abstain if adoption would drift."""
+                        search_ms: int = HINT_SEARCH_MS,
+                        rounds: int = 4,
+                        flicker_limit_ms: float | None = None) -> tuple[int | None, int | None] | None:
+    """Suggest the stable edges reached by repeated adoption.
+
+    If adoption drifts, abstain on a vanished suggestion, a cycle, or failure
+    to converge within the allowed rounds. With flicker_limit_ms, the stable
+    suggestion then closes short displayed gaps to the neighbours; closing only
+    widens it, so an abstention stays an abstention.
+    """
     def compute(current, observed=None):
         a, b = hint_speech_edges(activity, *current, lead_in_ms=lead_in_ms,
                                  lead_out_ms=lead_out_ms, previous=previous, following=following,
@@ -605,16 +631,41 @@ def suggest_group_times(activity, start: int, end: int, *,
              b + lead_out_ms if b is not None else None), current,
             previous=previous, following=following)
 
+    def adopt(current, suggested):
+        return tuple(c if s is None else s for c, s in zip(current, suggested))
+
+    def close(result):
+        return close_flicker_gaps(result, previous=previous, following=following,
+                                  flicker_limit_ms=flicker_limit_ms)
+
     current = (start, end)
-    suggested = compute(current, runs)
-    if suggested is None:
+    first = compute(current, runs)
+    if first is None:
         return None
-    adopted = tuple(c if s is None else s for c, s in zip(current, suggested))
+    state = adopt(current, first)
+    again = compute(state)
+    if again is None:
+        return close(first)
+    moved = adopt(state, again)
+    if moved == state:
+        return close(first)
+
     # Clamping or a clipped window can expose a different edge on the next search.
-    again = compute(adopted)
-    if again is not None and any(s is not None and s != c for c, s in zip(adopted, again)):
-        return None
-    return suggested
+    seen = [current, state]
+    state = moved
+    for _ in range(rounds - 1):
+        suggestion = compute(state)
+        if suggestion is None:
+            return None
+        new = adopt(state, suggestion)
+        if new == state:
+            return close(tuple(value if found is not None or value != old else None
+                               for found, value, old in zip(first, state, current)))
+        if new in seen:
+            return None
+        seen.append(state)
+        state = new
+    return None
 
 
 def snap_lines(features: AudioFeatures, lines: Iterable[tuple[int, int]], *,

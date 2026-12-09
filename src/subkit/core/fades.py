@@ -13,6 +13,7 @@ from ..ass.tags import Tag, parse_block
 from ..ass.text import plain_text, tokenize
 from ..languages import get_language
 from ..model.document import Document, Group, Member
+from .render_origin import rendered_text
 
 FADE_TAGS = {"fad", "fade"}
 
@@ -30,7 +31,7 @@ def _tags(text: str) -> list[Tag]:
 
 
 def _own_fade(member: Member) -> bool:
-    return bool(_tags(member.text) or
+    return bool(_tags(rendered_text(member)) or
                 any(t.name in FADE_TAGS for t in parse_block(str(member.overrides.get("raw") or ""))) or
                 any(t.name in FADE_TAGS for span in member.format
                     for t in parse_block(str((span.get("props") or {}).get("raw") or ""))))
@@ -39,7 +40,7 @@ def _own_fade(member: Member) -> bool:
 def _fade(member: Member) -> tuple[str, tuple | None]:
     # Whole-line user overrides replace both source fade spellings, as in apply_overrides.
     tags = [t for t in parse_block(str(member.overrides.get("raw") or "")) if t.name in FADE_TAGS]
-    tags = tags or _tags(member.text)
+    tags = tags or _tags(rendered_text(member))
     if not tags or len({t.name for t in tags}) != 1:
         return "", None
     values = []

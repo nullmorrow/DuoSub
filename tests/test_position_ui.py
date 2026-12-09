@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from tests import test_convert_ui as conversion_ui
 from PySide6.QtCore import QEvent, QTimer, Qt
@@ -129,7 +129,9 @@ class PositionUI(unittest.TestCase):
                 expected = {self.jp.id: {"pos": [120.3, 170]}}
                 if scope == "group":
                     expected[self.cn.id] = {"pos": [120.3, 100]}
-                self.session.editor.set_overrides.assert_called_once_with(expected, "位置")
+                self.session.editor.set_overrides.assert_called_once_with(expected, "位置", manual=True)
+                self.assertEqual(self.jp.extra["pos_src"], "manual")
+                self.assertEqual(self.cn.extra.get("pos_src"), "manual" if scope == "group" else None)
                 self.session.request_preview.assert_called()
                 self.assertIn("位置：1 组（Ctrl+Z 撤销）", self.window.statusBar().currentMessage())
                 self.assert_one_undo(before, "位置")
@@ -171,6 +173,8 @@ class PositionUI(unittest.TestCase):
         self.bar.alignments[3].click()
         self.assertEqual(self.jp.overrides, {"an": 3, "pos": [200, 210]})
         self.assertEqual(self.cn.overrides, {"an": 7, "pos": [100, 100]})
+        self.assertEqual(self.jp.extra["pos_src"], "manual")
+        self.assertNotIn("pos_src", self.cn.extra)
         self.assert_one_undo(before, "对齐点")
         self.preview()
         self.bar.scope_box.setCurrentIndex(0)
@@ -186,6 +190,7 @@ class PositionUI(unittest.TestCase):
         self.assertIn("两个端点一起移动", self.bar.x.toolTip())
         self.bar.y.setValue(180.1)
         self.assertEqual(self.jp.overrides["move"], [100, 180.1, 140, 230.1, 50, 900])
+        self.assertEqual(self.jp.extra["pos_src"], "manual")
         self.assertEqual(self.cn.overrides["pos"], [100, 110.1])
 
     def test_row_side_and_restore_obey_line_scope(self):
@@ -210,7 +215,8 @@ class PositionUI(unittest.TestCase):
         self.select("g", "b")
         self.window.subtitle_menu.aboutToShow.emit()
         self.assertEqual([a.text() for a in self.window.position_menu.actions()],
-                         ["左侧说话人", "右侧说话人", "移到顶部", "移到底部", "底部第二人", "", "恢复原位置"])
+                         ["左侧说话人", "右侧说话人", "移到顶部", "移到底部", "底部第二人", "", "恢复原位置", "",
+                          "去掉滚动特效（选中的组没有滚动特效）", "特效栏…", "恢复原字幕的特效栏（特效栏和原字幕一样）"])
         self.assertTrue(all(a.shortcut().isEmpty() for a in self.window.position_actions.values()))
         before = self.snapshot()
         self.window.position_actions["left"].trigger()
@@ -218,6 +224,7 @@ class PositionUI(unittest.TestCase):
         self.assertEqual(set(self.session.editor.set_overrides.call_args.args[0]), {self.cn.id, self.jp.id, second.id})
         self.assertEqual(self.jp.overrides["pos"][1], 170)
         self.assertEqual(second.overrides["pos"][1], 950)
+        self.assertTrue(all(m.extra.get("pos_src") == "manual" for m in (self.cn, self.jp, second)))
         self.assertIn("左侧说话人：2 组", self.window.statusBar().currentMessage())
         self.assert_one_undo(before, "左侧说话人")
 
@@ -233,6 +240,7 @@ class PositionUI(unittest.TestCase):
         self.session.editor.set_overrides.assert_called_once()
         self.assertEqual(self.cn.overrides, {})
         self.assertEqual(second.overrides, {"raw": r"\blur2"})
+        self.assertTrue(all(m.extra.get("pos_src") == "manual" for m in (self.cn, self.jp, second)))
         self.assertEqual(self.doc.annotations["a"].text, "saved")
         self.assertEqual(self.doc.karaoke, before["karaoke"])
         self.assert_one_undo(before, "恢复原位置")
@@ -255,6 +263,9 @@ class PositionUI(unittest.TestCase):
         self.assertEqual((self.cn.style, self.jp.style), ("CN.CustomTop", "JP.CustomTop"))
         self.assertEqual(self.cn.overrides, {})
         self.assertEqual(source.role, "dialogue")
+        self.assertNotIn("pos_src", source.extra)
+        self.assertEqual(self.cn.extra["pos_src"], "manual")
+        self.assertEqual(self.jp.extra["pos_src"], "manual")
         self.assertIn("移到顶部：1 组（Ctrl+Z 撤销）（2 组是歌曲、屏幕字或原字幕自带位置，没有改）",
                       self.window.statusBar().currentMessage())
         self.assert_one_undo(before, "移到顶部")
@@ -262,6 +273,56 @@ class PositionUI(unittest.TestCase):
         self.window._position_row_action("bottom")
         self.assertEqual((self.cn.style, self.jp.style), ("CN", "JP"))
         self.assertEqual(self.session.editor.history.undo().label, "移到底部")
+
+    def test_each_position_bar_preset_marks_and_repeating_creates_no_undo(self):
+        history = self.session.editor.history
+        for action in ("restore", "left", "right", "top", "bottom", "alt"):
+            with self.subTest(action=action):
+                self.preview()
+                before = self.snapshot()
+                count = len(history.done)
+                self.bar.presets[action].click()
+                self.assertEqual(len(history.done), count + 1)
+                self.assertTrue(all(self.doc.members[mid].extra["pos_src"] == "manual"
+                                    for mid in (self.cn.id, self.jp.id)))
+                self.preview()
+                self.bar.presets[action].click()
+                self.assertEqual(len(history.done), count + 1)
+                history.undo()
+                self.assertEqual(self.snapshot(), before)
+                self.cn, self.jp = self.doc.members[self.cn.id], self.doc.members[self.jp.id]
+
+    def test_restore_and_alignment_mark_current_position_without_new_overrides(self):
+        for action, label in ((self.bar.presets["restore"], "恢复原位置"),
+                              (self.bar.alignments[2], "对齐点")):
+            with self.subTest(label=label):
+                for member in (self.cn, self.jp):
+                    member.overrides.clear()
+                self.preview()
+                before = self.snapshot()
+                action.click()
+                self.assertTrue(all(m.extra["pos_src"] == "manual" and m.overrides == {}
+                                    for m in (self.cn, self.jp)))
+                self.assertEqual(self.session.editor.history.undo().label, label)
+                self.assertEqual(self.snapshot(), before)
+                self.cn, self.jp = self.doc.members[self.cn.id], self.doc.members[self.jp.id]
+
+    def test_typed_position_tag_marks_only_its_member_and_undo_restores_text(self):
+        self.cn.overrides.clear()
+        self.window.editor.textCommitted.emit(self.cn.id, "改字")
+        self.assertNotIn("pos_src", self.cn.extra)
+        self.assertEqual(self.session.editor.history.undo().label, "编辑文字")
+        self.cn = self.doc.members[self.cn.id]
+        before = self.snapshot()
+        text = r"{\an7\move(100,100,120,180,0,500)}HH"
+        self.window.editor.textCommitted.emit(self.cn.id, text)
+        self.assertEqual(self.cn.extra["pos_src"], "manual")
+        self.assertNotIn("pos_src", self.jp.extra)
+        self.preview()
+        event = next(e for e, o in zip(self.watch.ass.events, self.watch.owners) if o["member"] == self.cn.id)
+        self.assertIn(r"\move(100,100,120,180,0,500)", event.text)
+        self.assertEqual(self.session.editor.history.undo().label, "编辑文字")
+        self.assertEqual(self.snapshot(), before)
 
     def test_disabled_without_selection_and_pending_preview_does_not_reuse_coordinates(self):
         self.window.current_gid = None
@@ -311,21 +372,77 @@ class PositionUI(unittest.TestCase):
             self.window.set_watch_mode(True, pinned=pinned)
             self.app.processEvents()
             self.assertTrue(self.window.menuBar().isHidden())
-            alt_e = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_E, Qt.KeyboardModifier.AltModifier, "e")
-            self.assertIs(self.window._hidden_menu_for_key(alt_e), self.window.edit_menu)
+            alt_s = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_S, Qt.KeyboardModifier.AltModifier, "s")
+            self.assertIs(self.window._hidden_menu_for_key(alt_s), self.window.subtitle_menu)
             self.player.setFocus()
             self.app.processEvents()
-            QTest.keyClick(self.player, Qt.Key.Key_E, Qt.KeyboardModifier.AltModifier)
+            QTest.keyClick(self.player, Qt.Key.Key_S, Qt.KeyboardModifier.AltModifier)
             self.app.processEvents()
-            self.assertTrue(self.window.edit_menu.isVisible())
+            self.assertTrue(self.window.subtitle_menu.isVisible())
             self.window.position_actions[action].trigger()
-            self.window.edit_menu.hide()
+            self.window.subtitle_menu.hide()
             self.assertEqual(self.cn.overrides["an"], 7 if action == "left" else 9)
+            self.assertEqual(self.cn.extra["pos_src"], "manual")
+            self.assertEqual(self.jp.extra["pos_src"], "manual")
+            self.session.editor.history.undo()
+            self.cn, self.jp = self.doc.members[self.cn.id], self.doc.members[self.jp.id]
             self.player.message.assert_called()
             QTest.qWait(310)  # Drain the existing fullscreen welcome timers before disposing the window.
             self.window.set_watch_mode(False)
-            self.assertIsNone(self.window._hidden_menu_for_key(alt_e))
+            self.assertIsNone(self.window._hidden_menu_for_key(alt_s))
         self.assertEqual(self.session.editor.set_overrides.call_count, 2)
+
+    def test_f10_panel_buttons_move_the_whole_watch_group(self):
+        second = self.group("b")
+        second.overrides = {"an": 2, "pos": [900, 950]}
+        self.bar.scope_box.setCurrentIndex(1)   # 「只这一行」 in the editor; the F10 buttons still move the whole group
+        self.preview()
+        self.select("b")
+        self.window.show()
+        self.app.processEvents()
+        buttons = self.window.wave_panel.position_buttons
+        self.assertTrue(all(b.isHidden() for b in buttons.values()))
+        self.window.set_watch_mode(True, pinned=True)
+        self.app.processEvents()
+        self.assertFalse(any(b.isHidden() for b in buttons.values()))
+        self.watch.set_selected("g")            # the clicked subtitle wins over the list's current group
+        before = self.snapshot()
+        buttons["right"].click()
+        self.assertEqual((self.cn.overrides["an"], self.jp.overrides["an"]), (9, 9))
+        self.assertEqual([m.extra.get("pos_src") for m in (self.cn, self.jp, second)], ["manual", "manual", None])
+        self.assertEqual(second.overrides, {"an": 2, "pos": [900, 950]})
+        self.assertIn(call("右侧说话人：1 组（Ctrl+Z 撤销）", 3000), self.player.message.call_args_list)
+        self.assert_one_undo(before, "右侧说话人")
+        self.window._position_dirty = True
+        self.session.editor.set_overrides.reset_mock()
+        buttons["left"].click()
+        self.session.editor.set_overrides.assert_not_called()
+        self.assertEqual(self.player.message.call_args, call("先等待字幕预览更新"))
+        buttons["top"].click()
+        self.assertEqual(self.session.editor.history.undo().label, "移到顶部")
+        QTest.qWait(310)  # Drain the existing fullscreen welcome timers before disposing the window.
+        self.window.set_watch_mode(False)
+        self.assertTrue(all(b.isHidden() for b in buttons.values()))
+
+
+    def test_f11_waveform_button_marks_existing_bottom_second_speaker(self):
+        for member, style in ((self.cn, "CN.Alt"), (self.jp, "JP.Alt")):
+            member.role, member.style = "alt", style
+            member.overrides.clear()
+        self.preview()
+        self.window.show()
+        self.window.set_watch_mode(True, pinned=False)
+        self.watch.groupPicked.emit("g")
+        self.app.processEvents()
+        button = self.window.wave_panel.position_buttons["alt"]
+        self.assertTrue(button.isVisible())
+        before = self.snapshot()
+        button.click()
+        self.assertTrue(all(m.extra["pos_src"] == "manual" and m.overrides == {}
+                            for m in (self.cn, self.jp)))
+        self.assert_one_undo(before, "底部第二人")
+        QTest.qWait(310)
+        self.window.set_watch_mode(False)
 
 
 if __name__ == "__main__":

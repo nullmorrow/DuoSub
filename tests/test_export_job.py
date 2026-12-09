@@ -94,9 +94,11 @@ class ExportJobs(unittest.TestCase):
         japanese.id, japanese.lang, japanese.lane, japanese.style = "m_ja", "ja", "original", "JP"
         ep.document.members[japanese.id] = japanese
         ep.document.groups[0].members.append(japanese.id)
+        self.window.project = project
         self.session.episode = ep
         ep.validate = Mock(return_value=SimpleNamespace(ok=True, summary=lambda: "通过"))
         before = copy.deepcopy(ep.settings())
+        before["release"].update(name_format="short", zh_both=True)
         old = self.path / "out.zh-Hans.ass"
         old.write_bytes(b"keep simplified")
         old_v1 = self.path / "out.zh-Hans.v1.ass"
@@ -123,7 +125,8 @@ class ExportJobs(unittest.TestCase):
         self.assertEqual(ep.settings(), before)
         self.assertEqual(old.read_bytes(), b"keep simplified")
         self.assertEqual(old_v1.read_bytes(), b"keep v1")
-        self.assertTrue(self.settings.value("export/zh_both", False, type=bool))
+        self.assertFalse(self.settings.contains("export/zh_both"))
+        self.assertTrue(Project.open(project.root).data["settings"]["release"]["zh_both"])
 
     def test_two_copy_protects_second_source_before_first_write(self):
         self.prepare()

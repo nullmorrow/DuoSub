@@ -71,6 +71,8 @@ class RegistryTests(unittest.TestCase):
         expected = {
             "position.left": "左侧说话人", "position.right": "右侧说话人", "position.top": "移到顶部",
             "position.bottom": "移到底部", "position.alt": "底部第二人", "position.restore": "恢复原位置",
+            "position.scroll_off": "去掉滚动特效", "position.effect": "特效栏…",
+            "position.effect_restore": "恢复原字幕的特效栏",
             "tools.export_review": "导出审议包（发布前给大模型复查）…", "tools.import_review": "导回审议意见…",
             "tools.passage_library": "重复段落库…", "tools.record_passage": "记为重复段落…",
             "tools.find_passage": "查找并套用…", "tools.private": "私有功能",
@@ -85,7 +87,7 @@ class RegistryTests(unittest.TestCase):
         for action_id, text in expected.items():
             with self.subTest(action_id=action_id):
                 self.assertEqual(self.registry.lookup(action_id).text, text)
-        for kind in ("redistribute", "align_times", "fade"):
+        for kind in ("redistribute", "align_times", "fade", "source_tags_off", "source_tags_on"):
             for scope, text in (("line", "这一句"), ("selected", "选中的句"), ("song", "整首歌")):
                 self.assertEqual(self.registry.lookup(f"k.{kind}_{scope}").text, text + ("…" if kind == "fade" else ""))
         texts = {spec.text for spec in self.registry}
@@ -101,7 +103,8 @@ class RegistryTests(unittest.TestCase):
                 self.assertIn(spec.help_anchor, ids)
         for action_id, anchor in (("file.save", "save"), ("file.export_season", "export-season"),
                                   ("episode.video_links", "video-links"), ("episode.source_copies", "source-copies"),
-                                  ("time.unify_original", "unify-times"), ("play.toggle", "playback"),
+                                  ("time.refind", "dialogue-align"), ("time.unify_original", "unify-times"),
+                                  ("play.toggle", "playback"),
                                   ("display.replacements", "display-replacements"), ("tools.export_review", "review-packet")):
             self.assertEqual(self.registry.lookup(action_id).help_anchor, anchor)
 
@@ -115,7 +118,7 @@ class RegistryTests(unittest.TestCase):
             "time.end_minus": ("Shift+[", "{"), "time.end_plus": ("Shift+]", "}"),
             "play.group": ("R",), "play.toggle": ("Space",),
             "play.group_typing": ("Ctrl+R",), "play.toggle_plain": ("Ctrl+Space",),
-            "play.step_mode": ("Ctrl+Shift+Space",), "time.adopt": ("C",),
+            "play.step_mode": ("Ctrl+Shift+Space",), "time.adopt": ("C",), "time.refind": ("Shift+C",),
             "nav.prev": ("PgUp",), "nav.next": ("PgDown",), "ruby.edit": ("F2",),
             "ruby.regen": ("Ctrl+G",), "ruby.regen_all": ("Ctrl+Shift+G",),
         }
@@ -216,7 +219,8 @@ class RegistryTests(unittest.TestCase):
     def test_typing_metadata_for_mixed_and_text_keys(self):
         for action_id in ("play.toggle_plain", "play.group_typing", "file.save", "group.confirm_next"):
             self.assertTrue(self.registry.lookup(action_id).typing)
-        for action_id in ("play.toggle", "play.group", "play.s", "time.adopt", "time.start_minus", "watch.transform", "k.tap"):
+        for action_id in ("play.toggle", "play.group", "play.s", "time.adopt", "time.refind",
+                          "time.start_minus", "watch.transform", "k.tap"):
             self.assertFalse(self.registry.lookup(action_id).typing)
 
     def test_tap_requires_one_unmodified_non_modifier_key(self):

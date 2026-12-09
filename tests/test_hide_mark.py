@@ -96,8 +96,8 @@ class HideMarkCore(unittest.TestCase):
         planned = {"g0": [(0, 200)], "g1": [(110, 120)], "g2": [(300, 400)]}
         _clamp_neighbours(self.doc, mapped, planned)
         self.assertEqual(planned["g0"], [(0, 200)])
-        neighbours = WaveformView._hint_neighbours(SimpleNamespace(doc=self.doc), self.doc.groups[0])
-        self.assertEqual(neighbours, (None, self.doc.group_time(self.doc.groups[2])))
+        neighbours = WaveformView._hint_neighbour_groups(SimpleNamespace(doc=self.doc), self.doc.groups[0])
+        self.assertEqual(neighbours, (None, self.doc.groups[2]))
         result = WaveformView._compute_group_hints(SimpleNamespace(), self.doc.groups[1])
         self.assertIsNone(result["suggested"])
 

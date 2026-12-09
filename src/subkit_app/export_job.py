@@ -146,9 +146,17 @@ class SeasonExportJob(QRunnable):
 
     def run(self):
         from subkit.core import karaoke as kara
+        from subkit.core.terms import TERMS_PATH, load_terms
 
         try:
             episode_ids = list(dict.fromkeys(item[0] for item in self.items))
+            terms = None
+            if self.include_review:
+                self.runner.check_cancelled()
+                try:
+                    terms = load_terms(self.project.root / TERMS_PATH)
+                except (OSError, ValueError) as exc:
+                    self.review_errors.update(dict.fromkeys(episode_ids, str(exc)))
             episodes = {}
             for item in self.items:
                 eid, target = item[:2]
@@ -192,7 +200,7 @@ class SeasonExportJob(QRunnable):
                                 trans_lang=langs.get("translation", "zh"), chars=project.character_book(),
                                 pinyin_mode=project.pinyin_mode,
                                 display=DisplayRules.from_settings(project.settings()),
-                                check_cancelled=self.runner.check_cancelled)
+                                check_cancelled=self.runner.check_cancelled, terms=terms)
                             self.runner.check_cancelled()
                         except CancelledError:
                             raise

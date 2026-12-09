@@ -127,6 +127,41 @@ def scale_positions(text: str, sx: float) -> str:
                    for tok in tokenize(text))
 
 
+_SCROLL = re.compile(r"\s*(banner|scroll\s+up|scroll\s+down)\s*;", re.IGNORECASE)
+_PARAMETER = re.compile(r"\s*[-+]?\d+(?:\.\d+)?\s*")
+
+
+def is_scroll_effect(effect: Optional[str]) -> bool:
+    """An Effect field that scrolls the line: Banner;... or Scroll up / Scroll down;..."""
+    return bool(effect) and _SCROLL.match(effect) is not None
+
+
+def scale_effect(effect: str, sx: float, sy: float) -> str:
+    """The Effect field on a canvas resampled by (sx, sy).  Aegisub's resample leaves it alone, but scrolling counts
+    canvas pixels, so the same field on a 3x canvas scrolls at a third of the speed:
+
+        Banner;delay;direction;fade                delay (ms per pixel) / sx, fade width * sx
+        Scroll up|Scroll down;y1;y2;delay;fade     y1, y2 and fade height * sy, delay / sy
+
+    VSFilter and libass read whole numbers, so the results are rounded and a delay is at least 1.  The direction,
+    missing parameters and ones that are not numbers stay as written; other effects, and a canvas unchanged in the
+    scrolling direction, return the field untouched."""
+    found = _SCROLL.match(effect or "")
+    if found is None:
+        return effect
+    banner = found.group(1).lower() == "banner"
+    scale = sx if banner else sy
+    if scale == 1:
+        return effect
+    parts = effect.split(";")
+    delays, sizes = ((1,), (3,)) if banner else ((3,), (1, 2, 4))
+    for i in (*delays, *sizes):
+        if i < len(parts) and _PARAMETER.fullmatch(parts[i]):
+            value = float(parts[i])
+            parts[i] = str(max(1, round(value / scale)) if i in delays else round(value * scale))
+    return ";".join(parts)
+
+
 def resample(doc: AssDocument, new_x: int, new_y: int, *, video_height: Optional[int] = None) -> float:
     """Resample in place.  Returns the vertical scale factor."""
     old_x, old_y = doc.playres

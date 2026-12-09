@@ -17,11 +17,11 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Optional
 
-from PySide6.QtCore import QObject, QRunnable, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QPersistentModelIndex, QRunnable, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFontDatabase, QLinearGradient, QPainter, QPixmap
-from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox,
-                               QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QPushButton,
-                               QScrollArea, QSizePolicy, QSpinBox, QToolButton, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox,
+                               QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QPushButton,
+                               QScrollArea, QSizePolicy, QSpinBox, QTableWidget, QToolButton, QVBoxLayout, QWidget)
 
 from subkit import templates as T
 from subkit.proc import CancelledError, KillableRun
@@ -90,6 +90,162 @@ def _font_box() -> QComboBox:
     b.setMinimumWidth(220)
     b.setToolTip("字体名（libass 按这个名字找字体；中文名、英文名都可以）")
     return b
+
+
+class _FontTable(QGroupBox):
+    def __init__(self, title, columns, *, ordered=False):
+        super().__init__(title)
+        layout = QVBoxLayout(self)
+        self.table = QTableWidget(0, len(columns))
+        self.table.setHorizontalHeaderLabels(columns)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.table.verticalHeader().hide()
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        layout.addWidget(self.table)
+        buttons = QHBoxLayout()
+        add = QPushButton("添加")
+        remove = QPushButton("删除")
+        add.clicked.connect(self._add_empty)
+        remove.clicked.connect(self._remove)
+        buttons.addWidget(add)
+        buttons.addWidget(remove)
+        if ordered:
+            for label, step in (("上移", -1), ("下移", 1)):
+                button = QPushButton(label)
+                button.clicked.connect(lambda _checked=False, step=step: self._move(step))
+                buttons.addWidget(button)
+        buttons.addStretch()
+        layout.addLayout(buttons)
+
+    def append(self, values):
+        row = self.table.rowCount()
+        self.table.insertRow(row)
+        for col, value in enumerate(values):
+            box = _font_box()
+            box.setMinimumWidth(0)
+            box.setEditText(value)
+            self.table.setCellWidget(row, col, box)
+            index = QPersistentModelIndex(self.table.model().index(row, col))
+            for editor in (box, box.lineEdit()):
+                editor.font_cell = index
+                editor.installEventFilter(self)
+        return row
+
+    def eventFilter(self, obj, event):
+        if event.type() in (QEvent.Type.FocusIn, QEvent.Type.MouseButtonPress):
+            index = obj.font_cell
+            if index.isValid():
+                self.table.setCurrentCell(index.row(), index.column())
+        return super().eventFilter(obj, event)
+
+    def _add_empty(self):
+        row = self.append([""] * self.table.columnCount())
+        self.table.selectRow(row)
+        self.table.scrollToBottom()
+        self.table.cellWidget(row, 0).lineEdit().setFocus()
+
+    def _remove(self):
+        row = self.table.currentRow()
+        if row >= 0:
+            self.table.removeRow(row)
+
+    def _move(self, step):
+        row = self.table.currentRow()
+        other = row + step
+        if row >= 0 and 0 <= other < self.table.rowCount():
+            a, b = (self.table.cellWidget(index, 0) for index in (row, other))
+            first, second = a.currentText(), b.currentText()
+            a.setEditText(second)
+            b.setEditText(first)
+            self.table.selectRow(other)
+
+    def values(self):
+        for row in range(self.table.rowCount()):
+            yield tuple(self.table.cellWidget(row, col).currentText() for col in range(self.table.columnCount()))
+
+
+class DirectionFontsDialog(QDialog):
+    help_anchor = "template"
+
+    def __init__(self, setting, fonts, parent=None):
+        super().__init__(parent)
+        from ..help import dialog_buttons
+
+        self.fonts = fonts
+        self.setting = setting
+        self.setWindowTitle("输出方向换字体")
+        self.resize(850, 610)
+        root = QVBoxLayout(self)
+        self.mappings = _FontTable("登记字体", ("字体", "简体导出用", "繁体导出用"))
+        root.addWidget(self.mappings, 3)
+        directions = QHBoxLayout()
+        self.fallbacks = {}
+        maps = []
+        for direction, label in (("simplified", "简体"), ("traditional", "繁体")):
+            values = setting.get(direction, {})
+            maps.append(values.get("map", {}))
+            table = self.fallbacks[direction] = _FontTable(f"{label}候选字体", ("字体（按顺序补缺字）",), ordered=True)
+            for font in values.get("fallback", ()):
+                table.append((font,))
+            directions.addWidget(table)
+        for source in dict.fromkeys((*maps[0], *maps[1])):
+            self.mappings.append((source, maps[0].get(source, ""), maps[1].get(source, "")))
+        root.addLayout(directions, 2)
+        self.error = QLabel()
+        self.error.setWordWrap(True)
+        self.error.hide()
+        root.addWidget(self.error)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        fill = buttons.addButton("按字体方案填入", QDialogButtonBox.ButtonRole.ActionRole)
+        fill.clicked.connect(self._fill)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        dialog_buttons(self, buttons, auxiliary=(fill,))
+        root.addWidget(buttons)
+
+    def _fill(self):
+        hans, hant = self.fonts.cn_hans.strip(), self.fonts.cn_hant.strip()
+        if not hans or not hant or hans.casefold() == hant.casefold():
+            self.error.setText("当前字体方案的简体和繁体字体相同或未设置。")
+            self.error.show()
+            return
+        self.error.hide()
+        for column, source, target in ((1, hant, hans), (2, hans, hant)):
+            rows = [row for row, values in enumerate(self.mappings.values())
+                    if values[0].strip().casefold() == source.casefold()]
+            if any(self.mappings.table.cellWidget(row, column).currentText().strip() for row in rows):
+                continue
+            row = rows[0] if rows else self.mappings.append((source, "", ""))
+            self.mappings.table.cellWidget(row, column).setEditText(target)
+
+    def accept(self):
+        from subkit.core.direction_fonts import font_name
+
+        setting = {}
+        try:
+            for column, (direction, table) in enumerate(self.fallbacks.items(), 1):
+                names = set()
+                replacements = {}
+                for row, values in enumerate(self.mappings.values(), 1):
+                    target = values[column]
+                    if not target.strip():
+                        continue
+                    source = font_name(values[0])
+                    key = source.casefold()
+                    if key in names:
+                        raise ValueError(f"第 {row} 行重复登记字体：{source}")
+                    names.add(key)
+                    replacements[source] = font_name(target)
+                fallback = [font_name(value) for (value,) in table.values() if value.strip()]
+                if replacements or fallback:
+                    setting[direction] = {"map": replacements, "fallback": fallback}
+        except ValueError as exc:
+            self.error.setText(str(exc))
+            self.error.show()
+            return
+        self.setting = setting
+        super().accept()
 
 
 # ------------------------------------------------------------------ background work
@@ -196,13 +352,14 @@ class TemplateEditor(QWidget):
     changed = Signal()
 
     def __init__(self, parent=None, *, translation_lang: str = "zh-Hant", original_lang: str = "ja", scheme: Optional[dict] = None,
-                 current=None, video: Optional[Path] = None) -> None:
+                 current=None, video: Optional[Path] = None, direction_fonts: dict | None = None) -> None:
         """``scheme``: what project.json remembers; ``current``: the project's template (AssDocument) — read back
         when there is no scheme; ``video``: an episode video, offered as the preview background."""
         super().__init__(parent)
         self.lang = translation_lang
         self.original_lang = original_lang
         self.video = video
+        self.direction_fonts = direction_fonts
         self.extra_styles: list[str] = []          # styles of a loaded .ass file that are not the tool's own
         if scheme and scheme.get("fonts") is not None and not scheme.get("file"):
             self.fonts, self.pal = T.scheme_from_dict(scheme)
@@ -264,6 +421,10 @@ class TemplateEditor(QWidget):
         self.btn_file = QPushButton("从 .ass 文件读取…")
         self.btn_file.setToolTip("读入 DuoSub 模板，或选择字幕组的对白样式，只读入勾选的字体、颜色和位置")
         top.addWidget(self.btn_file)
+        if self.direction_fonts is not None:
+            self.btn_direction_fonts = QPushButton("输出方向换字体…")
+            self.btn_direction_fonts.clicked.connect(self._edit_direction_fonts)
+            top.addWidget(self.btn_direction_fonts)
         root.addLayout(top)
         body = QHBoxLayout()
         root.addLayout(body, 1)
@@ -542,6 +703,15 @@ class TemplateEditor(QWidget):
                     if T.build_styles(x, self.pal, translation_lang=self.lang) == styles), "custom")
         self.pal_box.setCurrentIndex(self.pal_box.findData(pid))
         self.font_box_set.setCurrentIndex(self.font_box_set.findData(fid))
+
+    def _edit_direction_fonts(self) -> None:
+        dialog = DirectionFontsDialog(self.direction_fonts, self.fonts, self)
+        try:
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                self.direction_fonts = dialog.setting
+                self.changed.emit()
+        finally:
+            dialog.deleteLater()
 
     def _edited(self) -> None:
         if self._loading:
@@ -877,12 +1047,13 @@ class TemplateDialog(QDialog):
     """An open project's styles (a new template version; the old one stays in templates/)."""
 
     def __init__(self, parent=None, *, translation_lang: str = "zh-Hant", original_lang: str = "ja", scheme: Optional[dict] = None, current=None,
-                 video: Optional[Path] = None) -> None:
+                 video: Optional[Path] = None, direction_fonts: dict | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("样式模板：字体、颜色和位置")
         self.resize(1360, 820)
         v = QVBoxLayout(self)
-        self.editor = TemplateEditor(self, translation_lang=translation_lang, original_lang=original_lang, scheme=scheme, current=current, video=video)
+        self.editor = TemplateEditor(self, translation_lang=translation_lang, original_lang=original_lang,
+                                     scheme=scheme, current=current, video=video, direction_fonts=direction_fonts)
         v.addWidget(self.editor, 1)
         tip = QLabel("保存成新版本的模板（旧模板文件留在工程的 templates 文件夹）；你自己加的其他样式（比如手写体）会原样保留。")
         tip.setWordWrap(True)

@@ -7,6 +7,7 @@ alignment spelling, rather than a general-purpose Japanese transliterator.
 from __future__ import annotations
 
 from collections.abc import Mapping
+import re
 
 
 _BASE = {
@@ -30,6 +31,48 @@ _BASE = {
 }
 _YOON = {"ゃ": "a", "ゅ": "u", "ょ": "o"}
 _SMALL_V = {"ぁ": "a", "ぃ": "i", "ぅ": "u", "ぇ": "e", "ぉ": "o"}
+
+
+_NUMBER = re.compile(r"[0-9０-９]+(?:[,，][0-9０-９]{3})*(?:[.．][0-9０-９]+)?")
+_NUMBER_WIDTH = str.maketrans("０１２３４５６７８９，．", "0123456789,.")
+_DIGIT_READINGS = ("ぜろ", "いち", "に", "さん", "よん", "ご", "ろく", "なな", "はち", "きゅう")
+_SMALL_UNITS = ("", "じゅう", "ひゃく", "せん")
+_UNIT_READINGS = {
+    (1, 1): "じゅう",
+    (2, 1): "ひゃく", (2, 3): "さんびゃく", (2, 6): "ろっぴゃく", (2, 8): "はっぴゃく",
+    (3, 1): "せん", (3, 3): "さんぜん", (3, 8): "はっせん",
+}
+
+
+def _integer_reading(whole: str) -> str:
+    if len(whole) > 16 or whole.startswith("0"):
+        return "".join(_DIGIT_READINGS[int(digit)] for digit in whole)
+
+    number = int(whole)
+    groups = []
+    for unit in ("", "まん", "おく", "ちょう"):
+        number, group = divmod(number, 10000)
+        if group:
+            parts = []
+            for place, char in enumerate(reversed(str(group))):
+                digit = int(char)
+                if digit:
+                    parts.append(_UNIT_READINGS.get((place, digit), _DIGIT_READINGS[digit] + _SMALL_UNITS[place]))
+            groups.append("".join(reversed(parts)) + unit)
+    return "".join(reversed(groups))
+
+
+def digits_to_kana(text: str) -> str:
+    """Replace Arabic number runs with hiragana readings."""
+    def read_number(match: re.Match[str]) -> str:
+        number = match[0].translate(_NUMBER_WIDTH).replace(",", "")
+        whole, _, fraction = number.partition(".")
+        reading = _integer_reading(whole)
+        if fraction:
+            reading += "てん" + "".join(_DIGIT_READINGS[int(digit)] for digit in fraction)
+        return reading
+
+    return _NUMBER.sub(read_number, text)
 
 
 def kata_to_hira(text: str) -> str:

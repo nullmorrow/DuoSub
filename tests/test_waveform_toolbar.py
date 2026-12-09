@@ -13,7 +13,7 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from PySide6.QtCore import QRectF, QSettings, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QPainter
-from PySide6.QtWidgets import QApplication, QToolButton
+from PySide6.QtWidgets import QApplication, QLabel, QToolButton
 from subkit_app.views.waveform import WaveformPanel, WaveformView, ruler_ticks
 
 
@@ -117,8 +117,10 @@ class WaveformToolbar(unittest.TestCase):
 
     def test_settings_menu_mirrors_controls_and_shared_k_checks(self):
         p = self.panel
+        # The dialogue alignment options follow suggestion padding.
         self.assertEqual([a.text() for a in p.settings_menu.actions()],
-                         ["振幅", "频谱配色", "打轴对象", "吸附", "吸附到提示线", "建议提前量", "跟随播放", "钉住", "重新读取音频"])
+                         ["振幅", "频谱配色", "打轴对象", "吸附", "吸附到提示线", "建议提前量",
+                          "台词对齐", "跟随播放", "钉住", "重新读取音频"])
         for button in (p.btn_snap, p.btn_onset, p.btn_follow, p.btn_pin):
             action = p.menu_actions[button]
             before = button.isChecked()
@@ -183,6 +185,57 @@ class WaveformToolbar(unittest.TestCase):
                 restored.deleteLater()
                 self.app.processEvents()
 
+    def test_dialogue_follow_menu_is_exclusive_and_restores_setting(self):
+        p = self.panel
+        auto, command = (p.dialogue_follow_actions[mode] for mode in ("auto", "command"))
+        items = p.dialogue_menu.actions()
+        self.assertEqual(items[3:5], [auto, command])
+        self.assertTrue(items[2].isSeparator())
+        self.assertTrue(items[5].isSeparator())
+        self.assertIs(items[6], p.dialogue_snap_action)
+        self.assertEqual([auto.text(), command.text()],
+                         ["改了时间就按新位置重找（推荐）", "只在按 Shift+C 时按新位置重找"])
+        for item in (auto, command):
+            self.assertTrue(item.isCheckable())
+            self.assertEqual(item.property("help_anchor"), "dialogue-align")
+            self.assertEqual(item.toolTip(),
+                             "把一句拖到或点到它的声音上，建议改在这个位置前后 0.3 秒内重新找；"
+                             "只是微调边界、或按 C 采用后，建议不再变化")
+        self.assertTrue(auto.isChecked())
+        self.assertFalse(command.isChecked())
+        self.assertTrue(self.view.dialogue_follow_user)
+
+        with tempfile.TemporaryDirectory(prefix="rough-refind-settings-") as tmp:
+            path = str(Path(tmp) / "settings.ini")
+            settings = QSettings(path, QSettings.Format.IniFormat)
+            p.set_settings(settings)
+            command.trigger()
+            self.assertTrue(command.isChecked())
+            self.assertFalse(auto.isChecked())
+            self.assertTrue(p.dialogue_auto_actions["auto"].isChecked())
+            self.assertFalse(self.view.dialogue_follow_user)
+            settings.sync()
+
+            restored = WaveformPanel(WaveformView())
+            try:
+                reader = QSettings(path, QSettings.Format.IniFormat)
+                self.assertEqual(reader.value("dialogue/follow_rough"), "command")
+                restored.set_settings(reader)
+                self.assertTrue(restored.dialogue_follow_actions["command"].isChecked())
+                self.assertFalse(restored.dialogue_follow_actions["auto"].isChecked())
+                self.assertFalse(restored.view.dialogue_follow_user)
+
+                reader.setValue("dialogue/follow_rough", "invalid")
+                restored.set_settings(reader)
+                self.assertTrue(restored.dialogue_follow_actions["auto"].isChecked())
+                self.assertFalse(restored.dialogue_follow_actions["command"].isChecked())
+                self.assertTrue(restored.view.dialogue_follow_user)
+                reader.sync()
+            finally:
+                restored.close()
+                restored.deleteLater()
+                self.app.processEvents()
+
     def test_more_menu_updates_disabled_reasons_import_and_project_presets(self):
         p = self.panel
         self.assertEqual([a.text() for a in p.more_menu.actions()], ["歌词", "特效"])
@@ -233,6 +286,33 @@ class WaveformToolbar(unittest.TestCase):
         for widget in (p.btn_kmap, p.btn_kenglish, p.btn_kimport, p.k_fx, p.btn_kparams):
             self.assertFalse(widget.isVisible())
 
+    def test_watch_mode_position_buttons_mirror_the_position_bar(self):
+        from subkit_app.views.position_bar import PositionBar
+        p = self.panel
+        p.resize(1400, 500)
+        p.show()
+        self.app.processEvents()
+        bar = PositionBar()
+        self.addCleanup(bar.deleteLater)
+        buttons = list(p.position_buttons.values())
+        self.assertEqual([(b.text(), b.toolTip()) for b in buttons],
+                         [(b.text(), b.toolTip()) for b in bar.presets.values()])
+        group = p.position_group
+        self.assertNotIn(group, p.wave_groups)
+        self.assertFalse(group.isVisible())
+        p.set_watch_mode(True)
+        self.app.processEvents()
+        self.assertTrue(group.isVisible())
+        self.assertTrue(all(b.isVisible() for b in buttons))
+        self.assertEqual(group.findChild(QLabel).text(), "位置")
+        requested = Mock()
+        p.positionRequested.connect(requested)
+        p.position_buttons["top"].click()
+        requested.assert_called_once_with("top")
+        p.set_watch_mode(False)
+        self.app.processEvents()
+        self.assertFalse(group.isVisible())
+
     def test_beat_chip_dark_backdrop_white_glyphs_and_cell_clipping(self):
         image = QImage(200, 80, QImage.Format.Format_ARGB32)
         image.fill(QColor("#ffff00"))
@@ -250,6 +330,8 @@ class WaveformToolbar(unittest.TestCase):
         p = self.panel
         for menu, action, anchor in ((p.settings_menu, p.menu_actions[p.btn_retry], "audio-read"),
                                      (p.padding_menu, p.padding_menu.actions()[0], "timing"),
+                                     (p.settings_menu, p.dialogue_menu.menuAction(), "dialogue-align"),
+                                     (p.dialogue_menu, p.dialogue_auto_actions["manual"], "dialogue-align"),
                                      (p.lyrics_menu, p.menu_actions[p.btn_kmap], "karaoke"),
                                      (p.more_menu.actions()[1].menu(), p.menu_actions[p.btn_kparams], "karaoke-fx")):
             menu.setActiveAction(action)

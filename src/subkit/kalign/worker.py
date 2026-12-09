@@ -9,11 +9,12 @@ import sys
 
 import numpy as np
 
-from subkit import proc
+from subkit import audio, autotime, proc
 from subkit.audio import ffmpeg_audio_index
 from . import cache, dialogue, models, song
 
 STAGES = {"extract", "download", "separate", "model1", "model2", "align", "done"}
+MODELS_MISSING = "models_missing"
 
 
 @dataclass
@@ -40,8 +41,11 @@ def request_from_json(value):
                     or line.start < 0 or line.end < line.start
                     or not isinstance(line.kana, str) or not isinstance(line.signature, str)):
                 raise ValueError("invalid dialogue line")
+        options = value.get("options", {})
+        if not isinstance(options, dict) or type(options.get("allow_download", True)) is not bool:
+            raise ValueError("dialogue allow_download must be a boolean")
         return Request(value["video"], value.get("audio_track"), None, value["cache_dir"], lines,
-                       value.get("options", {}), kind)
+                       options, kind)
     if kind != "song":
         raise ValueError("unknown alignment request kind")
     lines = []
@@ -166,11 +170,12 @@ def run_request(request: Request, notify=progress):
 
 
 def run_dialogue_request(request: Request, notify=progress):
-    """Whole-episode cache: float16 emissions + RMS, never separated vocals.
+    """Whole-episode cache: float16 emissions, RMS and vocal activity, never separated vocals.
 
-    Results are flat edge records with each input's signature. Missing edges
-    have null speech boundaries (and no_text for empty readings). Every run
-    realigns the supplied windows/text; cached audio cannot preserve stale rows.
+    Results are flat edge records with each input's signature and a fusion rule
+    version (rule). Missing edges have null speech boundaries (and no_text for
+    empty readings). Every run realigns the supplied windows/text; cached audio
+    cannot preserve stale rows.
     """
     video = Path(request.video)
     if not video.is_file():
@@ -182,13 +187,20 @@ def run_dialogue_request(request: Request, notify=progress):
         rms = np.load(directory / "rms.npy", allow_pickle=False)
     except (OSError, ValueError):
         rms = None
+    try:
+        activity = np.load(directory / "activity.npy", allow_pickle=False)
+    except (OSError, ValueError):
+        activity = None
     stdout = sys.stdout
     def download():
+        if not request.options.get("allow_download", True):
+            raise RuntimeError(MODELS_MISSING)
         with redirect_stdout(stdout):
             notify("download")
     notify("extract")
     mono16 = None
-    if rms is None or any(e is None for e in emissions):
+    missing_emission = any(e is None for e in emissions)
+    if rms is None or activity is None or missing_emission:
         raw = proc.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(video),
                         "-map", f"0:a:{index}", "-ac", "2", "-ar", "44100", "-f", "f32le", "-"],
                        capture_output=True, check=True, timeout=180).stdout
@@ -203,10 +215,13 @@ def run_dialogue_request(request: Request, notify=progress):
         if rms is None:
             rms = models.rms_db_10ms(vocals)
             cache.write_array(directory / "rms.npy", rms)
-        if any(e is None for e in emissions):
+        if activity is None or missing_emission:
             from scipy.signal import resample_poly
             mono16 = resample_poly(vocals.mean(axis=1), 160, 441).astype(np.float32)
         del vocals
+        if activity is None:
+            activity = autotime._snap_activity(audio.compute_features(mono16))
+            cache.write_array(directory / "activity.npy", activity)
     else:
         notify("extract", 1, 1)
     notify("separate", 1, 1)
@@ -225,11 +240,13 @@ def run_dialogue_request(request: Request, notify=progress):
         notify(stage, 1, 1)
     del mono16
     notify("align", 0, len(request.lines))
-    edges = dialogue.align_dialogue(request.lines, emissions, rms,
+    edges = dialogue.align_dialogue(request.lines, emissions, rms, activity=activity,
                                    progress=lambda done, total: notify("align", done, total))
     result = [dict(asdict(edge) if edge is not None else
                    dict(mid=line.mid, speech_start=None, speech_end=None, conf=0.0,
-                        flags=["no_text"] if not line.kana else []), signature=line.signature)
+                        flags=["no_text"] if not line.kana else []),
+                   signature=line.signature, rule=dialogue.FUSION_RULE,
+                   at=[line.start, line.end], near=[False, False])
               for line, edge in zip(request.lines, edges)]
     cache.write_json(directory / "dialogue.json", result)
     return result

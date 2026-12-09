@@ -228,7 +228,6 @@ class SeasonPresentationUI(_PresentationFixture, unittest.TestCase):
         return calls
 
     def test_season_default_reset_keyboard_help_and_no_saved_option(self):
-        before = copy.deepcopy(self.project.data)
         self.settings.setValue("export/annotation_order", "after_parent")
         d = self.hidden_dialog(SeasonExportDialog(self.project, self.settings, parent=self.window))
         d.folder.setText(str(self.out))
@@ -240,7 +239,9 @@ class SeasonPresentationUI(_PresentationFixture, unittest.TestCase):
         reopened = self.hidden_dialog(SeasonExportDialog(self.project, self.settings))
         self.assertEqual(reopened.annotation_order.currentData(), "end")
         self.assertEqual(self.settings.value("export/annotation_order"), "after_parent")
-        self.assertEqual(self.project.data, before)
+        release = Project.open(self.project.root).data["settings"]["release"]
+        self.assertEqual(release["season_suffix"], d.suffix.currentText())
+        self.assertNotIn("annotation_order", release)
         self.assertTrue(any("跳过空白字幕" in label.text() for label in d.findChildren(QLabel)))
         self.assertEqual(list(self.out.iterdir()), [])
 

@@ -15,8 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from subkit.kalign import available  # noqa: E402
-from subkit.kalign.tokens import (kana_tokens, kata_to_hira, mms_tokens, particle_positions,
-                                  romaji, sung_for_alignment)  # noqa: E402
+from subkit.kalign.tokens import (digits_to_kana, kana_tokens, kata_to_hira, mms_tokens,
+                                  particle_positions, romaji, sung_for_alignment)  # noqa: E402
 
 
 class Tokens(unittest.TestCase):
@@ -71,6 +71,34 @@ class Tokens(unittest.TestCase):
         self.assertEqual(romaji("ABC-z 123 愛、é！"), "abcz")
         self.assertEqual(romaji("漢字！？"), "")
         self.assertEqual(romaji(""), "")
+
+    def test_digits_to_kana(self):
+        for text, expected in (
+            ("５", "ご"),
+            ("6,000", "ろくせん"),
+            ("６，０００", "ろくせん"),
+            ("100", "ひゃく"),
+            ("２０１０", "にせんじゅう"),
+            ("3.5", "さんてんご"),
+            ("１,０００．０５", "せんてんぜろご"),
+            ("007", "ぜろぜろなな"),
+            ("0", "ぜろ"),
+            ("300", "さんびゃく"),
+            ("600", "ろっぴゃく"),
+            ("800", "はっぴゃく"),
+            ("3000", "さんぜん"),
+            ("8000", "はっせん"),
+            ("1000", "せん"),
+            ("18000", "いちまんはっせん"),
+            ("120000", "じゅうにまん"),
+            ("100000001", "いちおくいち"),
+            ("1000000000000000", "せんちょう"),
+            ("10000000000000001", "いち" + "ぜろ" * 15 + "いち"),
+            ("4兆5000億", "よん兆ごせん億"),
+            ("A，Ｂ．百万！", "A，Ｂ．百万！"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(digits_to_kana(text), expected)
 
     def test_mms_tokens_keep_letter_order_and_repeats(self):
         vocab = {c: i for i, c in enumerate("abcdefghijklmnopqrstuvwxyz", 1)}
