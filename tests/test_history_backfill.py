@@ -265,7 +265,7 @@ class BackfillTests(unittest.TestCase):
         self.assertEqual(self.document.read_bytes(), before)
         self.assertEqual([r["after"] for r in history.versions("cn")], ["旧句", "统一稿", "手调稿", "尚未保存"])
 
-    def test_interval_skips_members_without_a_matching_id(self):
+    def test_final_interval_records_new_members_separately(self):
         doc = self.episode.document
         member = doc.members.pop("ja")
         member.id = "new-ja"
@@ -274,7 +274,12 @@ class BackfillTests(unittest.TestCase):
         doc.structure_changed()
         self.episode.save()
         plan = self.plan()
-        self.assertEqual(plan.intervals[-1].records, [])
+        interval = plan.intervals[-1]
+        self.assertEqual((interval.matched, interval.unmatched, interval.created), (0, 0, 1))
+        record, = interval.records
+        self.assertEqual((record["member"], record["before"], record["after"], record["from"]),
+                         ("new-ja", None, "補足", []))
+        self.assertEqual(record["op"], "在「另存稿」这一批前后新增，来源不详")
 
     def test_cli_write_rolls_history_back_after_append_failure(self):
         for existing in (False, True):

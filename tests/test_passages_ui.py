@@ -73,7 +73,7 @@ class PassageUI(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         self.window = mw.MainWindow()
-        self.episode.text_history = Mock(has_records=False)
+        self.episode.text_history = Mock(has_records=False, has_suggestions=False)
         self.episode.reset_text_history = Mock()
         self.session = EpisodeSession(self.project, self.episode)
         self.session.request_preview = Mock()

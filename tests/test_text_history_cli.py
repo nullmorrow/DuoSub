@@ -4,6 +4,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -11,11 +12,18 @@ from unittest.mock import patch
 from subkit import duosub_cli
 from subkit.core import instance
 from subkit.core.delivery import MANIFEST_NAME
+from subkit.core.history_backfill import BackfillChangesets, plan_backfill, write_backfill
 from subkit.core.text_history import text_hash
+from subkit.core.text_origin import TextOrigins
 from subkit.core.workspace import DOCUMENT_FILE, EPISODE_FILE, Episode, Project
 from subkit.model.document import Document, Group, Member, Run
 from subkit.model.serialize import load_document
 from tests.test_duosub_cli import _cli
+
+
+def version(number, text, writer, **fields):
+    return dict(number=number, text=text, writer=writer, record_id=None, backfilled=False, evidence=None,
+                batch=None, reason=None, at=None, span=None, note=None, undone=False) | fields
 
 
 class TextHistoryCLITests(unittest.TestCase):
@@ -188,7 +196,8 @@ class TextHistoryCLITests(unittest.TestCase):
 
         self.assertEqual([(m["text_src"], m["versions"]) for m in query()], [(None, None), (None, None)])
         out, _ = self.invoke("query", *self.location, "--no-export", "--human")
-        self.assertEqual(out.count(" · 文字来源 无 · 无修改历史"), 2)
+        self.assertEqual([m["writer"] for m in query()], [{"state": None, "label": None}] * 2)
+        self.assertEqual(out.count(" · 文字来源 无 · 写入方 无 · 无修改历史"), 2)
 
         self.write_changeset()
         self.invoke("apply", str(self.changeset), "--write")
@@ -200,9 +209,13 @@ class TextHistoryCLITests(unittest.TestCase):
         cn, ja = query()
         self.assertEqual((cn["text_src"], cn["versions"]), ({"by": "tool", "v": record["id"]}, 2))
         self.assertEqual((ja["text_src"], ja["versions"]), (None, 1))
+        self.assertEqual(cn["writer"], {"state": "tool", "label": "工具：改动集"})
+        self.assertEqual(ja["writer"], {"state": "before_history", "label": "来源不详（开始留痕之前）"})
         out, _ = self.invoke("query", *self.location, "--no-export", "--human")
-        self.assertIn('时间来源 {"start":null,"end":null} · 位置来源 null · 文字来源 tool · 共 2 版', out)
-        self.assertIn('时间来源 {"start":null,"end":null} · 位置来源 null · 文字来源 无 · 共 1 版', out)
+        self.assertIn('时间来源 {"start":null,"end":null} · 位置来源 null'
+                      ' · 文字来源 tool · 写入方 工具：改动集 · 共 2 版', out)
+        self.assertIn('时间来源 {"start":null,"end":null} · 位置来源 null'
+                      ' · 文字来源 无 · 写入方 来源不详（开始留痕之前） · 共 1 版', out)
 
     def test_history_human_and_json_exact_with_both_lanes_and_member_filter(self):
         at = "2026-12-10T03:04:59+11:00"
@@ -239,8 +252,20 @@ class TextHistoryCLITests(unittest.TestCase):
             "    第 2 版 · 来源不详 · - · - · 12-10 03:04 · 元の台詞\n"
         ))
         expected = {"episode": "S01E01", "row": 1, "members": [
-            {"id": "m_cn", "lane": "translation", "records": cn},
-            {"id": "m_ja", "lane": "original", "records": ja},
+            {"id": "m_cn", "lane": "translation", "records": cn, "suggestions": [], "versions": [
+                version(0, "原句", "原字幕"),
+                version(1, "手改句", "手改", record_id="h_1", at=at),
+                version(2, "平板句", "手改（平板）", record_id="h_2", at=at),
+                version(3, "工具句\n第二行", "工具：改动集", record_id="h_3", at=at, batch="初校", reason="统一用词"),
+                version(4, "平板句", "撤销", record_id="h_4", at=at),
+                version(5, "工具句", "重做", record_id="h_5", at=at),
+                version(6, "原句", "还原", record_id="h_6", at=at),
+            ]},
+            {"id": "m_ja", "lane": "original", "records": ja, "suggestions": [], "versions": [
+                version(0, "元の台詞", "原字幕"),
+                version(1, "修正済み", "校对员", record_id="h_7", at=at),
+                version(2, "元の台詞", "来源不详", record_id="h_8", at=at),
+            ]},
         ]}
         out, err = self.invoke("history", *self.location, "--json")
         self.assertEqual(err, "")
@@ -255,10 +280,169 @@ class TextHistoryCLITests(unittest.TestCase):
         out, err = self.invoke("history", *self.location, "--json")
         self.assertEqual(err, "")
         self.assertEqual(json.loads(out), {"episode": "S01E01", "row": 1, "members": [
-            {"id": "m_cn", "lane": "translation", "records": []},
-            {"id": "m_ja", "lane": "original", "records": []},
+            {"id": "m_cn", "lane": "translation", "records": [], "suggestions": [],
+             "versions": [version(0, "原句", "原字幕")]},
+            {"id": "m_ja", "lane": "original", "records": [], "suggestions": [],
+             "versions": [version(0, "元の台詞", "原字幕")]},
         ]})
         self.assertFalse(self.history_file.exists())
+
+    def test_regroup_history_matches_panel_with_and_without_suggestions(self):
+        from PySide6.QtWidgets import QApplication
+        from subkit_app.views.source_panel import SourcePanel
+
+        source_file = self.folder / "两句.srt"
+        source_file.write_text("1\n00:00:01,000 --> 00:00:02,000\n原句\n\n"
+                               "2\n00:00:02,000 --> 00:00:03,000\n下句\n\n", encoding="utf-8")
+        source = self.episode.add_source(source_file, lang="zh-Hans", lane="translation")
+        doc = self.episode.document
+        member = doc.members["m_cn"]
+        first = Run("原句", src=source.id, e=0, b=2)
+        second = Run("下句", src=source.id, e=1, b=2)
+        member.runs = [first, Run("　", kind="sep"), second]
+        with patch("subkit.core.workspace.time.strftime", return_value="20261128-233259"):
+            self.episode.backup_document(doc, "逐段分组前")
+        member.runs = [Run(r"{\i1}", kind="tag"), first]
+        with patch("subkit.core.workspace.time.strftime", return_value="20261128-234700"):
+            self.episode.backup_document(doc, "拼接前")
+        self.episode.save()
+        saved = self.document_file.read_bytes()
+        self.assertEqual(write_backfill(self.episode, plan_backfill(self.episode, BackfillChangesets())), 1)
+        raw, = self.text_records()
+        self.assertEqual(raw["before"], "原句　下句")
+        self.assertEqual(raw["after"], "原句")
+
+        history = self.episode.text_history
+        app = QApplication.instance() or QApplication([])
+        panel = SourcePanel()
+        self.addCleanup(panel.close)
+        panel.set_data(doc, self.episode.sources, TextOrigins(doc, self.episode.sources), history=history)
+        span = "在「逐段分组前」和「拼接前」两个备份之间（11-28 23:32–23:47）"
+        note = "没有改字：这一步改的是这一行包含哪几句原文（分组、拼接或挪行）；和原字幕相同"
+        options = (*self.location, "--member", member.id)
+        expected = [
+            "    第 0 版 · 原字幕 · 原句",
+            "    第 1 版 · 最早的备份里 · 原句　下句",
+            f"    第 2 版 · 来源不详（回填） · - · - · {span} · 原句 · {note}",
+        ]
+        suggestion = dict(type="suggestion", id="s_1", member=member.id, target="prehistory",
+                          verdict="pending", batch="复核", text="建议句")
+        for suggest in (False, True):
+            with self.subTest(suggest=suggest):
+                lines = expected[:]
+                if suggest:
+                    history.add_suggestions([suggestion], doc)
+                    lines.insert(2, "      待定的建议 · 复核 · 裁定：待定 · 建议句")
+                panel.show_group(doc.groups[0])
+                app.processEvents()
+                out, err = self.invoke("history", *options)
+                self.assertEqual(err, "")
+                self.assertEqual(out.splitlines()[1:], lines)
+                plain = panel.toPlainText()
+                self.assertEqual(re.findall(r"第 (\d+) 版 ·", plain), re.findall(r"第 (\d+) 版 ·", out))
+                self.assertIn("第 1 版 · 最早的备份里", plain)
+                self.assertIn(span, plain)
+                self.assertEqual(plain.count("11-28 23:32"), 1)
+                fmt = panel.document().find(note).charFormat()
+                self.assertTrue(fmt.fontItalic())
+                self.assertEqual(fmt.foreground().color().name(), "#8c959f")
+                self.assertEqual("待定的建议" in plain, suggest)
+
+                out, _ = self.invoke("history", *options, "--json")
+                item, = json.loads(out)["members"]
+                self.assertEqual(item["records"], [raw])
+                self.assertEqual(item["versions"], [
+                    version(0, "原句", "原字幕"), version(1, "原句　下句", "最早的备份里"),
+                    version(2, "原句", "来源不详", record_id=raw["id"], backfilled=True,
+                            at=raw["at"], span=span, note=note),
+                ])
+        history.append_block([
+            dict(type="batch", id="b_regroup", label="分组"),
+            dict(type="attribution", id="a_regroup", target=raw["id"], batch="b_regroup", by="tool",
+                 tool="脚本", scope="interval", evidence="batch", reason="移出下一句"),
+        ])
+        panel.show_group(doc.groups[0])
+        self.assertIn(f"第 2 版 · 回填 · 工具：脚本 · 按批次归属（整段） · 分组 · 移出下一句 · {span}",
+                      panel.toPlainText())
+        self.assertEqual(self.document_file.read_bytes(), saved)
+
+    def test_backfill_spans_use_the_record_block_and_require_times_in_names(self):
+        oldest, next_day, last = (
+            "document-20261128-233259-初稿.json",
+            "document-20261129-000000-复校.json",
+            "document-20261130-035900-终校.json",
+        )
+        no_time = "document-20261210-日期稿.json"
+        first_block = dict(type="backfill", id="b_first", backups=[oldest, next_day, last])
+        second_block = dict(type="backfill", id="b_second", backups=[oldest, no_time, "旧备份.json"])
+        entries = [
+            ("", None, "旧句"),
+            (oldest, "旧句", "初稿"),
+            (last, "初稿", "原句"),
+            (no_time, "原句", "又改"),
+            ("旧备份.json", "又改", "原句"),
+        ]
+        records = [dict(type="text", member="m_cn", id=f"h_{i}", at=f"2026-11-{25+i}T00:00:00+11:00",
+                        before=before, after=after, by="unknown", backup=backup, backfilled=True)
+                   for i, (backup, before, after) in enumerate(entries)]
+        self.write_history_fixture(first_block, *records[:3], second_block, *records[3:])
+        out, _ = self.invoke("history", *self.location, "--member", "m_cn", "--json")
+        item, = json.loads(out)["members"]
+        self.assertEqual(item["records"], records)
+        self.assertEqual([entry["span"] for entry in item["versions"]], [
+            None, "最早的备份（11-28 23:32）之前",
+            "在「初稿」和「复校」两个备份之间（11-28 23:32–11-29 00:00）",
+            "在「终校」这个备份之后（11-30 03:59 起）", None, None,
+        ])
+
+    def test_query_and_history_show_attribution_without_changing_records(self):
+        at = "2026-11-28T23:32:59+11:00"
+        record = dict(type="text", member="m_cn", at=at, id="h_1", by="unknown",
+                      before="旧句", after="原句", backfilled=True, backup="archive.json")
+        self.write_history_fixture(record)
+        options = (*self.location, "--no-export")
+        out, _ = self.invoke("query", *options)
+        self.assertEqual(json.loads(out.splitlines()[0])["members"][0]["writer"],
+                         {"state": "unknown", "label": "来源不详（回填）"})
+        attribution = dict(type="attribution", id="attr", target=record["id"], by="tool", tool="脚本",
+                           batch="b_1", scope="listed", evidence="list_text", reason="按原稿重分")
+        self.write_history_fixture(record, dict(type="batch", id="b_1", label="分组"), attribution)
+        saved = self.history_file.read_bytes()
+        out, _ = self.invoke("query", *options)
+        member = json.loads(out.splitlines()[0])["members"][0]
+        self.assertIsNone(member["text_src"])
+        label = "工具：脚本 · 对上清单"
+        self.assertEqual(member["writer"], {"state": "tool", "label": f"{label}（回填）"})
+        out, _ = self.invoke("query", *options, "--human")
+        # Same count as the source panel: original, the earliest backup's 「旧句」 and the record.
+        self.assertIn(f"文字来源 无 · 写入方 {label}（回填） · 共 3 版", out)
+        out, _ = self.invoke("history", *self.location, "--member", "m_cn", "--json")
+        item, = json.loads(out)["members"]
+        self.assertEqual(item["records"], [record])
+        self.assertEqual(item["versions"][-1], version(2, "原句", label, record_id="h_1", at=at,
+                         backfilled=True, evidence="list_text", batch="分组", reason="按原稿重分"))
+        out, _ = self.invoke("history", *self.location, "--member", "m_cn")
+        self.assertIn(f"第 2 版 · {label}（回填） · 分组 · 按原稿重分 · - · 原句", out)
+        self.assertEqual(self.history_file.read_bytes(), saved)
+
+    def test_version_note_checks_stored_text_provenance(self):
+        source = {"src": "cn", "text": "前句"}
+        tags = [{"kind": "tag", "text": r"{\i1}"}, {"kind": "sep", "text": "　"}]
+        inserted = {"ins": "i_text", "text": "改字", "render_src": "cn"}
+        records = [
+            dict(before="前文", after="前句", runs=[source, *tags]),
+            dict(before="前句", after="改字", runs=[source, inserted]),
+            dict(before="改字", after="原句", runs=None),
+            dict(before=None, after="前句", runs=[source]),
+            dict(before="前句", after="前句", runs=[source]),
+        ]
+        self.write_history_fixture(*(dict(type="text", member="m_cn", id=f"h_{i}", by="tool", **record)
+                                     for i, record in enumerate(records)))
+        out, _ = self.invoke("history", *self.location, "--member", "m_cn", "--json")
+        item, = json.loads(out)["members"]
+        self.assertEqual([entry["note"] for entry in item["versions"] if entry["record_id"]], [
+            "没有改字：这一步改的是这一行包含哪几句原文（分组、拼接或挪行）", None, None, None, None,
+        ])
 
     def test_history_reserves_backfill_first_positional_word(self):
         for options in ((), ("--json",)):

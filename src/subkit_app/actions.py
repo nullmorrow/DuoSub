@@ -394,6 +394,7 @@ DEFAULT_ACTIONS = (
     _spec("tools.find_passage", "查找并套用…", anchor="passages"),
     _spec("tools.brackets_to_text", "原字幕括号里的片假名不是注音：放回正文…", anchor="add-episode"),
     _spec("tools.history_backfill", "从备份和变更单回填…", anchor="text-history-backfill"),
+    _spec("tools.record_rejected", "驳回变更单条目时记成未采纳的建议", anchor="text-history-suggestions"),
     _spec("tools.tablet", "平板连接…", anchor="tablet"),
     _spec("tools.shortcuts", "快捷键…", anchor="keys"),
     _spec("tools.private", "私有功能", anchor="fonts"),

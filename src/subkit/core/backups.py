@@ -16,6 +16,7 @@ from .editor_text import editing_text
 from .render_origin import EFFECT_OWN, SOURCE_TAGS_OFF
 
 
+BACKFILL_BACKUP_NAME = re.compile(r"document-(\d{8})(?:-(\d{6}))?-(.+)\.json")
 _STAMP = r"[0-9]{8}-[0-9]{6}"
 _BACKUP = re.compile(rf"document-(?P<stamp>{_STAMP})-(?P<label>.+?)(?:-(?P<suffix>[1-9][0-9]*))?\.json")
 _DISCARDED = re.compile(rf"autosave-discarded-(?P<stamp>{_STAMP})(?:-(?P<suffix>[1-9][0-9]*))?\.json")
@@ -56,6 +57,19 @@ class DocumentDiff:
 
     def category_counts(self) -> dict[str, int]:
         return {name: sum(name in row.categories for row in self.changed) for name in DIFF_LABELS}
+
+
+def parse_backfill_backup_name(name: str, *, allow_date_only: bool = False) -> tuple[datetime, str] | None:
+    match = BACKFILL_BACKUP_NAME.fullmatch(name)
+    if match is None:
+        return None
+    date, time, label = match.groups()
+    if time is None and not allow_date_only:
+        return None
+    try:
+        return datetime.strptime(date + (time or "000000"), "%Y%m%d%H%M%S"), label
+    except ValueError:
+        return None
 
 
 def list_backups(episode_dir: Path) -> list[Backup]:

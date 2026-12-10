@@ -38,7 +38,7 @@ if TYPE_CHECKING:
     from .convert import ConvertPlan
     from .passages import ApplySummary, PassagePlan
     from .position import VerticalResult
-    from .text_history import TextHistory
+    from .text_history import TextHistory, VersionEntry
 
 SENT_END = get_language("ja").sentence_punctuation
 SPACES = " 　\t"
@@ -618,13 +618,15 @@ class Editor:
         return self.history.manual_overwrites
 
     def writing(self, by: str = "tool", *, tool=None, author=None, batch=None, batch_label=None,
-                changeset_sha=None, reasons=None, confidences=None, changes=None, device=None, approved_by=None):
+                changeset_sha=None, reasons=None, confidences=None, changes=None, device=None, approved_by=None,
+                adopted_suggestions=None):
         """Declare who writes text in this scope. Inner declarations take precedence."""
         if by not in WRITERS:
             raise ValueError(f"无效的文字写入方：{by}")
         return self.history.writing(Writer(by=by, tool=tool, author=author, batch=batch, batch_label=batch_label,
                                            changeset_sha=changeset_sha, reasons=reasons, confidences=confidences,
-                                           changes=changes, device=device, approved_by=approved_by))
+                                           changes=changes, device=device, approved_by=approved_by,
+                                           adopted_suggestions=adopted_suggestions))
 
     def restore_document(self, other: Document, label: str = "从备份还原") -> bool:
         """Replace the document in place, preserving the history's revision clock."""
@@ -2027,6 +2029,35 @@ class Editor:
         if entry.text == current:
             return RevertResult(True, None)
 
+        with self.writing(by="manual", tool="DuoSub"):
+            return self._restore_version_text(member, entry, history, f"退回到第 {entry.number} 版")
+
+    def adopt_suggestion(self, member_id: str, suggestion_id: str, *, history: TextHistory) -> bool:
+        """Adopt an open suggestion as one manual edit with a history link."""
+        member = self.doc.members[member_id]
+        entries = history.version_list(member, self.doc, self.sources, include_prehistory=True)
+        suggestion = next((record for records in history.suggestions_for(member, entries).values()
+                           for record in records if record["id"] == suggestion_id), None)
+        if suggestion is None:
+            raise ValueError("这一行没有这条建议")
+        if history.suggestion_state(suggestion, member) != "open":
+            return False
+        text = suggestion["text"]
+        entry = next((version for version in reversed(entries)
+                      if version.text == text and (version.number == 0 or version.record_id)), None)
+        label = "改用建议"
+        with self.writing(by="manual", tool="DuoSub", reasons={member_id: f"改用建议：{suggestion['batch']}"},
+                          adopted_suggestions={member_id: suggestion_id}):
+            if entry is None:
+                self.replace_text(member_id, text, _history_label=label)
+            else:
+                self._restore_version_text(member, entry, history, label)
+        return True
+
+    def _restore_version_text(self, member: Member, entry: VersionEntry,
+                              history: TextHistory, label: str) -> RevertResult:
+        member_id, record_id = member.id, entry.record_id
+        current = current_text(member)
         hidden = hidden_pieces(self.doc, member)
         if record_id is None:
             stones = [stone for stone in self.doc.tombstones if stone.member == member_id]
@@ -2044,12 +2075,10 @@ class Editor:
         else:
             ids = set()
 
-        label = f"退回到第 {entry.number} 版"
-        with self.writing(by="manual", tool="DuoSub"):
-            if result.exact:
-                self.history.run(label, lambda tx: self._restore_version_runs(tx, member_id, target, ids, hidden))
-            else:
-                self.replace_text(member_id, entry.text, _history_label=label)
+        if result.exact:
+            self.history.run(label, lambda tx: self._restore_version_runs(tx, member_id, target, ids, hidden))
+        else:
+            self.replace_text(member_id, entry.text, _history_label=label)
         return result
 
     def _source_version_runs(self, member: Member, stones: list[Tombstone], hidden: list[Comment]) -> list[Run] | None:

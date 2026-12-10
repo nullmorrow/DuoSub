@@ -19,6 +19,7 @@ from ..model.document import Comment, Document, Member
 from ..model.ids import new_id
 from ..model.serialize import run_to_json
 from . import text_origin
+from .backups import parse_backfill_backup_name
 from .text_origin import current_text
 
 if TYPE_CHECKING:
@@ -29,6 +30,8 @@ FORMAT_VERSION = 1
 WRITERS = ("manual", "tool", "restore", "unknown")
 BEFORE_HISTORY_LABEL = "来源不详（开始留痕之前）"
 _AUTOSAVE = "history-autosave.jsonl"
+_SUGGESTION_KINDS = ("suggestion", "suggestion_import")
+_SYNTHETIC_TARGETS = ("original", "prehistory")
 _EARLIEST = datetime.min.replace(tzinfo=timezone.utc)
 
 
@@ -52,6 +55,9 @@ class VersionEntry:
     backfilled: bool = False
     undone: bool = False
     separator: str | None = None
+    note: str | None = None
+    span: str | None = None
+    evidence: str | None = None
 
 
 @dataclass
@@ -67,6 +73,9 @@ class Writer:
     changes: Mapping[str, str] | None = None
     device: str | None = None
     approved_by: str | None = None
+    adopted_suggestions: Mapping[str, str] | None = None
+    reason: str | None = None
+    reuse_batch: bool = True
     batch_record: dict | None = field(default=None, init=False)
 
     def batch_for(self, at: str) -> dict | None:
@@ -93,6 +102,11 @@ def history_writer(record: dict) -> str:
     if by == "manual":
         return "手改（平板）" if record.get("device") == "tablet" else "手改"
     if by == "tool":
+        if record.get("attributed"):
+            label = "对上清单" if record.get("evidence") == "list_text" else "按批次归属"
+            if record.get("scope") == "interval":
+                label += "（整段）"
+            return f"工具：{record.get('tool') or '未声明'} · {label}"
         return record.get("author") or f"工具：{record.get('tool') or '未声明'}"
     return "还原" if by == "restore" else "来源不详"
 
@@ -137,6 +151,36 @@ def _record_time(record: dict) -> datetime:
     return _EARLIEST
 
 
+def _version_note(record: dict, original: str | None) -> str | None:
+    before, after = record.get("before"), record.get("after")
+    if before is None or before == after:
+        return None
+    text_runs = [run for run in record.get("runs") or () if run.get("kind", "text") == "text"]
+    if not text_runs or any(not run.get("src") or run.get("ins") is not None for run in text_runs):
+        return None
+    note = "没有改字：这一步改的是这一行包含哪几句原文（分组、拼接或挪行）"
+    return note + "；和原字幕相同" if after == original else note
+
+
+def _backup_spans(backups: list[str]) -> dict[str, str]:
+    # The backfill block stores the snapshots in the order they were compared.
+    parsed = [parse_backfill_backup_name(name) for name in backups]
+    spans = {}
+    if parsed and parsed[0] is not None:
+        spans[""] = f"最早的备份（{parsed[0][0]:%m-%d %H:%M}）之前"
+    for name, start, end in zip(backups, parsed, [*parsed[1:], None]):
+        if start is None:
+            continue
+        at, label = start
+        if end is not None:
+            until, next_label = end
+            end_time = until.strftime("%H:%M" if at.date() == until.date() else "%m-%d %H:%M")
+            spans[name] = f"在「{label}」和「{next_label}」两个备份之间（{at:%m-%d %H:%M}–{end_time}）"
+        elif name == backups[-1]:
+            spans[name] = f"在「{label}」这个备份之后（{at:%m-%d %H:%M} 起）"
+    return spans
+
+
 def _record(kind: str, at: str, **fields) -> dict:
     return {"type": kind, "id": new_id("b_" if kind == "batch" else "h_"), "at": at, **fields}
 
@@ -162,7 +206,7 @@ def _text_record(episode: str, at: str, op: str, before: Member | None, after: M
     return _record(
         "text", at, episode=episode, group=member.group, member=mid, lane=member.lane,
         by=writer.by, tool=writer.tool, author=writer.author, device=writer.device, approved_by=writer.approved_by,
-        reason=(writer.reasons or {}).get(mid), confidence=(writer.confidences or {}).get(mid),
+        reason=(writer.reasons or {}).get(mid, writer.reason), confidence=(writer.confidences or {}).get(mid),
         change=(writer.changes or {}).get(mid), op=op, before=before_text, after=after_text,
         runs=[run_to_json(r) for r in after.runs] if after is not None else None,
         src_events=[list(event) for event in sorted(_events(member))], **fields,
@@ -231,6 +275,20 @@ class TextHistory:
         self.pending: list[dict] = []
         self._records: list[dict] = []
         self._by_id: dict[str, dict] = {}
+        self._attributions: dict[str, dict] = {}
+        self._backfill_intervals: dict[tuple[str, str], int] = {}
+        self._block_spans: dict[str, str] = {}
+        self._version_spans: dict[int, str] = {}
+        self._attributed_batch_start: dict[str, tuple[bool, datetime, bool, int]] = {}
+        self._disk_order: dict[str, int] = {}
+        self._suggestions_by_target: dict[str, list[dict]] = defaultdict(list)
+        self._synthetic_suggestions: dict[tuple[str, str], list[dict]] = defaultdict(list)
+        self._adopted_suggestions: dict[str, set[str]] = defaultdict(set)
+        self._open_suggestions: dict[str, tuple[int, str, bool]] = {}
+        self._suggestion_stones: dict[str, list] = {}
+        self._suggestion_stones_doc: Document | None = None
+        self._suggestion_stones_revision = -1
+        self._doc: Document | None = None
         self._by_member: dict[str, list[tuple[int, dict]]] = {}
         self._by_event: dict[tuple[str, int], list[tuple[int, dict]]] = defaultdict(list)
         self._by_text: dict[tuple[str, str], tuple[int, dict]] = {}
@@ -250,6 +308,7 @@ class TextHistory:
         self._baseline_position = -1
         self._unknown: dict[str, dict] = {}
         self._header_written = False
+        self._version_history_written = False
         self._loaded = False
         self._disk_end = self._valid_end = 0
         self._needs_newline = False
@@ -275,6 +334,15 @@ class TextHistory:
 
         self.pending.clear()
         self._by_id.clear()
+        self._attributions.clear()
+        self._backfill_intervals.clear()
+        self._block_spans.clear()
+        self._version_spans.clear()
+        self._attributed_batch_start.clear()
+        self._suggestions_by_target.clear()
+        self._synthetic_suggestions.clear()
+        self._adopted_suggestions.clear()
+        self._open_suggestions.clear()
         self._by_member.clear()
         self._by_event.clear()
         self._by_text.clear()
@@ -296,6 +364,10 @@ class TextHistory:
         self._disk_end, self._valid_end = len(raw), valid_end
         self._needs_newline = bool(valid_end and raw[valid_end - 1:valid_end] != b"\n")
         self._records = records[1:]
+        self._disk_order = {record["id"]: pos for pos, record in enumerate(self._records) if "id" in record}
+        self._version_history_written = self._header_written and (
+            not self._records or any(record.get("type") not in _SUGGESTION_KINDS for record in self._records)
+        )
         for record in self._records:
             self._index(record)
         if self._baseline_position == -1:
@@ -334,11 +406,28 @@ class TextHistory:
             self._index_text(pos, record, mid)
         elif kind in ("batch", "backfill") and record_id is not None:
             self._batch_entries[record_id] = pos, record
+            if kind == "backfill":
+                self._block_spans = _backup_spans(record.get("backups") or [])
+        elif kind == "attribution":
+            target = self.record(record["target"])
+            if target is not None and target.get("type") == "text" and target.get("backfilled"):
+                self._attributions[record["target"]] = record
+                start = self._backfill_order(target)
+                batch = record["batch"]
+                self._attributed_batch_start[batch] = min(start, self._attributed_batch_start.get(batch, start))
+        elif kind == "suggestion":
+            target = record["target"]
+            if target in _SYNTHETIC_TARGETS:
+                self._synthetic_suggestions[mid, target].append(record)
+            else:
+                self._suggestions_by_target[target].append(record)
+            self._open_suggestions.clear()
         elif kind == "ack":
             self._acks.add((mid, record.get("of")))
         elif kind in ("baseline", "remerge"):
             members = record.get("members") or {}
             if kind == "remerge":
+                self._open_suggestions.clear()
                 self._remerge_position = pos
                 for mid in members.keys() - self._baseline.keys() - self._by_member.keys():
                     self._remerge_birth.setdefault(mid, pos)
@@ -347,6 +436,9 @@ class TextHistory:
 
     def _index_text(self, pos: int, record: dict, mid: str) -> None:
         self._by_member.setdefault(mid, []).append((pos, record))
+        self._open_suggestions.clear()
+        if record.get("type") == "text" and isinstance(record.get("adopted_suggestion"), str):
+            self._adopted_suggestions[record["adopted_suggestion"]].add(record["id"])
         tx = record.get("tx")
         if tx is not None:
             self._tx_start.setdefault(tx, pos)
@@ -356,6 +448,10 @@ class TextHistory:
             for sid, event in record.get("src_events") or ():
                 self._by_event[sid, event].append((pos, record))
         if record.get("backfilled"):
+            span = self._block_spans.get(record.get("backup"))
+            if span is not None:
+                self._version_spans[pos] = span
+            self._backfill_intervals.setdefault((record.get("backup", ""), record.get("at")), pos)
             previous = self._latest_backfill.get(mid)
             if previous is None or self._batch_order(*previous) < self._batch_order(pos, record):
                 self._latest_backfill[mid] = pos, record
@@ -425,7 +521,7 @@ class TextHistory:
             batch = active.batch_for(at)
             if batch is not None and batch["id"] not in tx.text_batches:
                 # Approving a changeset entry by entry is still one batch: reuse the episode's earlier record.
-                same = self._same_batch(batch)
+                same = self._same_batch(batch) if active.reuse_batch else self.record(batch["id"])
                 if same is not None:
                     active.batch_record = batch = same
                 else:
@@ -433,6 +529,9 @@ class TextHistory:
             record = _text_record(self.episode_id, at, tx.label, before, after, old, new, active,
                                   tx=tx.op, batch=batch["id"] if batch else None, overwrote_manual=None,
                                   **{"from": lineage.get(mid, [])})
+            suggestion_id = (active.adopted_suggestions or {}).get(mid)
+            if suggestion_id is not None:
+                record["adopted_suggestion"] = suggestion_id
             if active.by != "manual":
                 stamp = text_stamp(before)
                 if stamp.get("by") == "manual":
@@ -470,8 +569,10 @@ class TextHistory:
         prefix, initial = [], []
         if not self._header_written:
             prefix.append({"format": FORMAT, "format_version": FORMAT_VERSION, "episode": self.episode_id})
-        if not self._records:
-            # A pending remerge may already be indexed. Keep the original load baseline for file creation.
+        writes_versions = any(record.get("type") not in _SUGGESTION_KINDS for record in records)
+        if ((writes_versions and not self._version_history_written)
+                or (self._version_history_written and not self._records)):
+            # Suggestion-only files do not establish a baseline. A pending remerge may already be indexed.
             initial.append(_record("baseline", _now(), members=self._initial_baseline))
         data = (b"\n" if self._needs_newline else b"") + _json_lines([*prefix, *initial, *records])
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -493,7 +594,11 @@ class TextHistory:
         self._disk_end = self._valid_end = start + len(data)
         self._needs_newline = False
         self._header_written = True
+        self._version_history_written |= writes_versions
         self._by_id.update((record["id"], record) for record in initial)
+        for pos, record in enumerate((*initial, *records), len(self._records)):
+            if "id" in record:
+                self._disk_order[record["id"]] = pos
         self._records.extend(initial)
         self._records.extend(records)
 
@@ -509,10 +614,28 @@ class TextHistory:
 
     def append_backfill(self, records: list[dict], doc: Document) -> None:
         """Persist and index recovered history independently of pending live edits."""
+        self.append_block(records)
+        self.reconcile(doc)
+
+    def append_block(self, records: list[dict]) -> None:
+        """Persist a block independently of unsaved edits."""
         self._append(records)
         for record in records:
             self._index(record)
-        self.reconcile(doc)
+
+    def add_suggestions(self, records: list[dict], doc: Document) -> bool:
+        """Persist suggestions to saved versions, or queue the entire block with its unsaved targets."""
+        if not self._loaded:
+            self.load(doc)
+        if not records:
+            return True
+        if all(record["target"] in _SYNTHETIC_TARGETS or record["target"] in self._disk_order
+               for record in records if record["type"] == "suggestion"):
+            self.append_block(records)
+            return True
+        self.add_pending(records)
+        self.write_autosave(self.path.parent / "journal")
+        return False
 
     def write_autosave(self, journal_dir: Path) -> None:
         path = Path(journal_dir) / _AUTOSAVE
@@ -575,8 +698,12 @@ class TextHistory:
         return None
 
     def reconcile(self, doc: Document) -> dict[str, str]:
+        self._doc = doc
+        self._open_suggestions.clear()
+        self._suggestion_stones.clear()
+        self._suggestion_stones_doc = None
         unknown = {}
-        if self._header_written:
+        if self.has_version_history:
             at = _now()
             for mid, member in doc.members.items():
                 visible = current_text(member)
@@ -592,6 +719,14 @@ class TextHistory:
 
     def record(self, record_id: str) -> dict | None:
         return self._by_id.get(record_id)
+
+    def effective_record(self, record: dict) -> dict:
+        """Return the writer view of a record while keeping the stored record intact."""
+        attribution = self._attributions.get(record.get("id"))
+        if attribution is None:
+            return record
+        fields = ("by", "tool", "author", "batch", "reason", "scope", "evidence")
+        return {**record, **{key: attribution.get(key) for key in fields}, "attributed": True}
 
     def versions(self, member_id: str) -> list[dict]:
         """Own versions and inherited versions strictly before their point of divergence."""
@@ -613,14 +748,9 @@ class TextHistory:
                 stack.extend((parent, start) for parent in (record.get("from") or ()))
         return found
 
-    def version_list(self, member: Member, doc: Document, sources: Mapping, *,
-                     include_prehistory: bool = False) -> list[VersionEntry]:
-        stones = [stone for stone in doc.tombstones if stone.member == member.id]
-        hidden = text_origin.hidden_pieces(doc, member)
-        original, _ = text_origin.original_text(member, sources, stones, hidden)
-        entries = [VersionEntry(number=0, text=original, writer="原字幕")]
+    def _version_lineage(self, member: Member, doc: Document | None, stones, hidden) -> dict[int, dict]:
         stack = [(member.id, self._position)]
-        if self._remerge_position >= 0:
+        if self._remerge_position >= 0 and doc is not None:
             # A remerge creates fresh member IDs. Reattach older versions by source event.
             events = _events(member)
             events.update((stone.src, stone.e) for stone in stones)
@@ -630,7 +760,15 @@ class TextHistory:
                 for pos, record in self._by_event.get(event, ()):
                     if pos < self._remerge_position or record.get("backfilled"):
                         stack.append((record["member"], min(pos + 1, self._remerge_position)))
-        found = self._version_records(stack)
+        return self._version_records(stack)
+
+    def version_list(self, member: Member, doc: Document, sources: Mapping, *,
+                     include_prehistory: bool = False) -> list[VersionEntry]:
+        stones = [stone for stone in doc.tombstones if stone.member == member.id]
+        hidden = text_origin.hidden_pieces(doc, member)
+        original, _ = text_origin.original_text(member, sources, stones, hidden)
+        entries = [VersionEntry(number=0, text=original, writer="原字幕")]
+        found = self._version_lineage(member, doc, stones, hidden)
         records = sorted(((pos, record) for pos, record in found.items() if record.get("type") == "text"),
                          key=lambda item: self._batch_order(*item))
         if include_prehistory:
@@ -638,7 +776,8 @@ class TextHistory:
             if before is None and self.mark_state(member) == "before_history":
                 before = current_text(member)
             if before is not None and before != original:
-                entries.append(VersionEntry(1, before, BEFORE_HISTORY_LABEL, previous_text=original))
+                writer = "最早的备份里" if records and records[0][1].get("backfilled") else BEFORE_HISTORY_LABEL
+                entries.append(VersionEntry(1, before, writer, previous_text=original))
         undone = set()
         for _, record in records:
             undone.update(record.get("undo_of") or ())
@@ -650,6 +789,7 @@ class TextHistory:
                     pos < self._remerge_position or record.get("backfilled")):
                 separator = "整集重新合并之前"
                 remerge_separator = False
+            record = self.effective_record(record)
             batch = self._batch_entries.get(record.get("batch"))
             entries.append(VersionEntry(
                 number=len(entries), record_id=record.get("id"), text=record.get("after"),
@@ -657,8 +797,68 @@ class TextHistory:
                 batch_label=batch[1].get("label") if batch else None, reason=record.get("reason"),
                 at=record.get("at"), backfilled=bool(record.get("backfilled")),
                 undone=record.get("id") in undone, separator=separator,
+                note=_version_note(record, original), span=self._version_spans.get(pos),
+                evidence=record.get("evidence"),
             ))
         return entries
+
+    @property
+    def has_suggestions(self) -> bool:
+        return bool(self._suggestions_by_target or self._synthetic_suggestions)
+
+    def suggestions_for(self, member: Member, entries: Iterable[VersionEntry]) -> dict[int, list[dict]]:
+        """Group suggestions under the versions they target, in physical file order."""
+        result = {}
+        for index, entry in enumerate(entries):
+            if entry.record_id is not None:
+                records = self._suggestions_by_target.get(entry.record_id)
+            else:
+                target = "original" if entry.number == 0 else "prehistory"
+                records = self._synthetic_suggestions.get((member.id, target))
+            if records:
+                # Unflushed records follow all records on disk, even independent appends.
+                result[index] = sorted(records, key=lambda record: self._disk_order.get(record["id"], len(self._records)))
+        return result
+
+    def _suggestion_state(self, suggestion: dict, visible: str) -> str:
+        adoptions = self._adopted_suggestions.get(suggestion["id"])
+        if adoptions and not adoptions.issubset(self._undone_ids):
+            return "adopted"
+        return "closed" if suggestion["verdict"] == "rewritten" or suggestion["text"] == visible else "open"
+
+    def suggestion_state(self, suggestion: dict, member: Member) -> str:
+        return self._suggestion_state(suggestion, current_text(member))
+
+    def has_open_suggestions(self, member: Member) -> bool:
+        if not self.has_suggestions:
+            return False
+        doc = self._editor.doc if self._editor is not None else self._doc
+        revision = doc.revision if doc is not None else 0
+        visible = current_text(member)
+        cached = self._open_suggestions.get(member.id)
+        if cached is not None and cached[:2] == (revision, visible):
+            return cached[2]
+        records = [record for target in _SYNTHETIC_TARGETS
+                   for record in self._synthetic_suggestions.get((member.id, target), ())]
+        if self._suggestions_by_target:
+            stones, hidden = (), ()
+            if self._remerge_position >= 0 and doc is not None:
+                if self._suggestion_stones_doc is not doc or self._suggestion_stones_revision != revision:
+                    by_member = defaultdict(list)
+                    for stone in doc.tombstones:
+                        by_member[stone.member].append(stone)
+                    self._suggestion_stones = by_member
+                    self._suggestion_stones_doc = doc
+                    self._suggestion_stones_revision = revision
+                    self._open_suggestions.clear()
+                stones = self._suggestion_stones.get(member.id, ())
+                hidden = text_origin.hidden_pieces(doc, member)
+            for record in self._version_lineage(member, doc, stones, hidden).values():
+                if record.get("type") == "text":
+                    records.extend(self._suggestions_by_target.get(record.get("id"), ()))
+        opened = any(self._suggestion_state(record, visible) == "open" for record in records)
+        self._open_suggestions[member.id] = revision, visible, opened
+        return opened
 
     def _lineage_separator(self, record: dict, pos: int, doc: Document) -> str | None:
         parents = record.get("from") or ()
@@ -689,9 +889,11 @@ class TextHistory:
             # Unknown observations may supersede an older stamp without editing it.
             if latest is not None and latest.get("by") == "unknown" and latest.get("after") == visible:
                 return latest
-            return stamped
+            return self.effective_record(stamped)
         pos, record = self._by_text.get((member.id, visible), (-1, None))
-        return record if pos > self._baseline_position else self._matching_backfill(member.id, visible)
+        if pos <= self._baseline_position:
+            record = self._matching_backfill(member.id, visible)
+        return self.effective_record(record) if record is not None else None
 
     def state(self, member: Member) -> str | None:
         if member.id in self._unknown:
@@ -722,7 +924,7 @@ class TextHistory:
         if record is not None:
             return "manual_overwritten" if self._unacknowledged_overwrite(member.id, record) else record["by"]
         baseline = self._baseline.get(member.id)
-        if self._header_written and baseline is not None and baseline == text_hash(visible):
+        if self.has_version_history and baseline is not None and baseline == text_hash(visible):
             return "before_history"
         return None
 
@@ -739,9 +941,14 @@ class TextHistory:
         return self._header_written
 
     @property
+    def has_version_history(self) -> bool:
+        """Whether a save or backfill has established the history of text versions."""
+        return self._version_history_written
+
+    @property
     def has_records(self) -> bool:
-        """Whether there is history to show: a history file, or edits of this session not saved yet."""
-        return self._header_written or bool(self.pending)
+        """Whether there is version history to show, including this session's unsaved edits."""
+        return self.has_version_history or any(record.get("type") not in _SUGGESTION_KINDS for record in self.pending)
 
     def batch_of(self, member: Member) -> str | None:
         record = self.explaining_record(member)
@@ -762,31 +969,42 @@ class TextHistory:
         ordered = sorted(self._batch_entries.values(), key=lambda item: (_record_time(item[1]), item[0]), reverse=True)
         return [record for _, record in ordered if record.get("type") == "batch"]
 
-    def _batch_order(self, pos: int, record: dict) -> tuple[bool, datetime, int]:
+    def _batch_order(self, pos: int, record: dict) -> tuple[bool, datetime, bool, int]:
         # Backfills are appended on disk but precede live records in the comparison timeline.
         batch = self._batch_entries.get(record.get("batch"))
         backfill = record.get("type") == "backfill" or record.get("backfilled") or (
             batch is not None and batch[1].get("type") == "backfill")
-        return not backfill, _record_time(record) if backfill else _EARLIEST, pos
+        # The oldest interval and the first backup interval share a timestamp.
+        before_oldest = record.get("backup") == ""
+        return not backfill, _record_time(record) if backfill else _EARLIEST, not before_oldest, pos
+
+    def _backfill_order(self, record: dict) -> tuple[bool, datetime, bool, int]:
+        # Compare at the recovered interval's start, even when the batch was appended later.
+        pos = self._backfill_intervals[record.get("backup", ""), record.get("at")]
+        return self._batch_order(pos, record)
 
     def text_before_batch(self, member: Member, batch_id: str) -> str | None | BatchText:
         """Visible text before a batch, NEW for a member absent then, or None for an unknown batch."""
         batch = self._batch_entries.get(batch_id)
         if batch is None:
             return None
-        cutoff = self._batch_order(*batch)
-        if member.id in self._remerge_birth and (True, _EARLIEST, self._remerge_birth[member.id]) >= cutoff:
+        attributed_start = self._attributed_batch_start.get(batch_id)
+        cutoff = self._batch_order(*batch) if attributed_start is None else attributed_start
+        if member.id in self._remerge_birth and (True, _EARLIEST, True, self._remerge_birth[member.id]) >= cutoff:
             return NEW
         before, after = None, None
         for pos, record in self._by_member.get(member.id, ()):
             if record.get("type") != "text":
                 continue
-            order = self._batch_order(pos, record)
+            record = self.effective_record(record)
+            order = (self._backfill_order(record) if attributed_start is not None and record.get("backfilled")
+                     else self._batch_order(pos, record))
+            position = order, pos
             if order < cutoff:
-                if before is None or before[0] < order:
-                    before = order, record
-            elif after is None or order < after[0]:
-                after = order, record
+                if before is None or before[0] < position:
+                    before = position, record
+            elif after is None or position < after[0]:
+                after = position, record
         if before is not None:
             record = before[1]
             deleted = not record.get("backfilled") and "runs" in record and record["runs"] is None
@@ -794,8 +1012,11 @@ class TextHistory:
         if after is not None:
             record = after[1]
             # An unknown observation also uses before=null, even for a pre-existing member.
-            if record.get("before") is None and record.get("by") != "unknown":
-                return NEW
+            if record.get("before") is None:
+                # Backfilled new lines say so explicitly; other backfill records without `before` predate history.
+                created = bool(record.get("created")) if record.get("backfilled") else record.get("by") != "unknown"
+                if created:
+                    return NEW
             return record.get("before")
         return current_text(member)
 

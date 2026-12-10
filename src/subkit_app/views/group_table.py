@@ -28,6 +28,7 @@ UNKNOWN_MARK_COLOR = "#9AA0A6"
 CHANGED_ONLY = "只看改过的行"
 MANUAL_ONLY = "只看手改的行"
 OVERWRITTEN_ONLY = "只看手改被覆盖的行"
+SUGGESTIONS_ONLY = "只看有未采纳建议的行"
 BATCH_ONLY = "只看某一批改的…"
 _HISTORY_FILTERS = (MANUAL_ONLY, OVERWRITTEN_ONLY, BATCH_ONLY)
 _MANUAL_MARK_PRIORITY = {"manual_overwritten": 2, "manual": 1}
@@ -296,7 +297,7 @@ class GroupTableModel(QAbstractTableModel):
 
 class GroupFilter(QSortFilterProxyModel):
     MODES = ("全部", "只看对白", "只看歌曲", "只有一种语言的对白", "需要处理", "只看已标记", "只看已隐藏",
-             CHANGED_ONLY, *_HISTORY_FILTERS)
+             CHANGED_ONLY, MANUAL_ONLY, OVERWRITTEN_ONLY, SUGGESTIONS_ONLY, BATCH_ONLY)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -317,6 +318,10 @@ class GroupFilter(QSortFilterProxyModel):
             return False
         if self.mode == CHANGED_ONLY:
             return m.marks is not None and m.marks.group_status(g.id) is not None
+        if self.mode == SUGGESTIONS_ONLY:
+            history = m.text_history
+            return history is not None and any(history.has_open_suggestions(member)
+                                               for member in m.doc.members_of(g))
         if self.mode in _HISTORY_FILTERS:
             history = m.text_history
             if history is None or not history.has_history_file:

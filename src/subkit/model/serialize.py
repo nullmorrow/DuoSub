@@ -13,7 +13,7 @@ import tempfile
 from dataclasses import fields
 from itertools import chain
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .document import (FORMAT_DOCUMENT, Annotation, Comment, Document, Group, Member, Run, Tombstone)
 
@@ -141,7 +141,7 @@ def read_json(path: Path) -> Any:
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
-def save_document(doc: Document, path: Path) -> None:
+def save_document(doc: Document, path: Path, *, before_upgrade_backup: Callable[[Path], None] | None = None) -> None:
     path = Path(path)
     data = document_to_json(doc)
     if data["format_version"] > 1 and path.is_file():
@@ -155,6 +155,8 @@ def save_document(doc: Document, path: Path) -> None:
                 backup = path.with_name(f"{path.stem}.v{previous}{tail}.bak.json")
                 try:
                     with backup.open("xb") as stream:
+                        if before_upgrade_backup is not None:
+                            before_upgrade_backup(backup)
                         stream.write(original)
                         stream.flush()
                         os.fsync(stream.fileno())

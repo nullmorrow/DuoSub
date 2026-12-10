@@ -11,6 +11,7 @@ from typing import Optional
 from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtWidgets import QTextBrowser
 
+from subkit.core.suggestions import VERDICT_LABELS, VERDICT_NAMES
 from subkit.core.text_history import TextHistory, VersionEntry
 from subkit.core.text_origin import CHANGED, DELETED, HIDDEN, NEW, TextOrigins, current_text
 from subkit.languages import lane_label
@@ -32,8 +33,8 @@ def _fmt(ms: int) -> str:
     return f"{ms // 60000}:{ms % 60000 / 1000:06.3f}"
 
 
-def _version_diff(entry: VersionEntry) -> str:
-    previous, current = entry.previous_text, entry.text or ""
+def _version_diff(previous: str | None, current: str | None) -> str:
+    current = current or ""
     if previous is None:
         return _piece_html(current)
     parts = []
@@ -63,6 +64,7 @@ class SourcePanel(QTextBrowser):
     help_anchor = "review"
     groupRequested = Signal(str)
     revertRequested = Signal(str, str)
+    adoptRequested = Signal(str, str)
     keepToolRequested = Signal(str, str)
 
     def __init__(self, parent=None) -> None:
@@ -86,19 +88,41 @@ class SourcePanel(QTextBrowser):
         action, _, target = url.toString().partition(":")
         if action == "g" and target:
             self.groupRequested.emit(target)
-        elif action in ("revert", "keep"):
+        elif action in ("revert", "keep", "adopt"):
             mid, _, rid = target.partition(":")
             if mid and rid:
                 if action == "revert":
                     self.revertRequested.emit(mid, "" if rid == "0" else rid)
-                else:
+                elif action == "keep":
                     self.keepToolRequested.emit(mid, rid)
+                else:
+                    self.adoptRequested.emit(mid, rid)
 
-    def _versions(self, member: Member, status: str) -> list[str]:
+    def _suggestion_paragraph(self, member: Member, entry: VersionEntry, suggestion: dict, state: str,
+                              entries: list[VersionEntry], adoptions: dict[str, int]) -> str:
+        verdict = suggestion["verdict"]
+        fields = (VERDICT_LABELS[verdict], suggestion.get("author"), suggestion.get("batch"),
+                  suggestion.get("reason"), f"裁定：{VERDICT_NAMES[verdict]}",
+                  suggestion.get("decided_by"), suggestion.get("verdict_reason"))
+        line = " · ".join(_piece_html(field) for field in fields if field)
+        line += " · " + _version_diff(entry.text, suggestion["text"])
+        if verdict == "rewritten" and suggestion.get("adopted_text") is not None:
+            rewritten = next((version for version in entries[entry.number + 1:]
+                              if version.text == suggestion["adopted_text"]), None)
+            if rewritten is not None:
+                line += f" · 改写后写入的是第 {rewritten.number} 版"
+        if state == "adopted" and suggestion["id"] in adoptions:
+            line += f" · 已改用（第 {adoptions[suggestion['id']]} 版）"
+        elif state == "open":
+            line += "   " + _version_link("adopt", member.id, suggestion["id"], "改用这一版")
+        return f"<p style='margin-left:2em;color:#8c959f;white-space:pre-wrap'>{line}</p>"
+
+    def _versions(self, member: Member, status: str | None) -> list[str]:
         entries = self.history.version_list(member, self.doc, self.sources, include_prehistory=True)
+        suggestions = self.history.suggestions_for(member, entries) if self.history.has_suggestions else {}
         blocks = []
         if status not in (CHANGED, NEW):
-            if not any(entry.record_id for entry in entries):
+            if not suggestions and (status is None or not any(entry.record_id for entry in entries)):
                 return []
             lane = html.escape(lane_label(member.lane, self.languages))
             blocks.append(f"<p><strong>{lane} · 现在与原字幕相同</strong></p>")
@@ -110,14 +134,28 @@ class SourcePanel(QTextBrowser):
                 links.append(_version_link("revert", member.id, manual["id"], "退回到手改版"))
             links.append(_version_link("keep", member.id, overwritten["tool"]["id"], "保留工具版本"))
             blocks.append(f"<p>手改被工具覆盖：{'　'.join(links)}</p>")
-        blocks.append(f"<p>版本（共 {len(entries)} 版）</p>")
+        states = {record["id"]: self.history.suggestion_state(record, member)
+                  for records in suggestions.values() for record in records}
+        count = sum(state == "open" for state in states.values())
+        extra = f" · 另有 {count} 条未采纳的建议" if count else ""
+        blocks.append(f"<p>版本（共 {len(entries)} 版{extra}）</p>")
         current = current_text(member)
-        for entry in entries:
+        adoptions = {}
+        if suggestions:
+            for entry in entries:
+                if entry.record_id and not entry.undone:
+                    adopted = self.history.record(entry.record_id).get("adopted_suggestion")
+                    if adopted is not None:
+                        adoptions[adopted] = entry.number
+        for index, entry in enumerate(entries):
             if entry.separator:
                 blocks.append(f"<p style='color:#8c959f;font-style:italic'>{_piece_html(entry.separator)}</p>")
             writer = f"回填 · {entry.writer}" if entry.backfilled else entry.writer
-            fields = (f"第 {entry.number} 版", writer, entry.batch_label, entry.reason, _version_time(entry.at))
-            line = " · ".join(_piece_html(field) for field in fields if field) + " · " + _version_diff(entry)
+            when = entry.span if entry.backfilled else _version_time(entry.at)
+            fields = (f"第 {entry.number} 版", writer, entry.batch_label, entry.reason, when)
+            line = " · ".join(_piece_html(field) for field in fields if field) + " · " + _version_diff(entry.previous_text, entry.text)
+            if entry.note:
+                line += " · " + _piece_html(entry.note, "color:#8c959f;font-style:italic")
             style = "white-space:pre-wrap"
             if entry.undone:
                 line += "（已撤销）"
@@ -126,6 +164,9 @@ class SourcePanel(QTextBrowser):
             if rid and entry.text is not None and entry.text != current:
                 line += "   " + _version_link("revert", member.id, rid, "退回到这一版")
             blocks.append(f"<p style='{style}'>{line}</p>")
+            for suggestion in suggestions.get(index, ()):
+                blocks.append(self._suggestion_paragraph(member, entry, suggestion, states[suggestion["id"]],
+                                                         entries, adoptions))
         return blocks
 
     def _comparison(self, g: Group) -> list[str]:
@@ -133,12 +174,10 @@ class SourcePanel(QTextBrowser):
             return []
         blocks = []
         original_styles = {DELETED: DELETED_STYLE, HIDDEN: HIDDEN_STYLE}
-        show_versions = self.history is not None and self.history.has_records
+        show_versions = self.history is not None and (self.history.has_records or self.history.has_suggestions)
         for mid in g.members:
             origin = self.origins.get(mid)
-            if origin is None:
-                continue
-            status = origin.status
+            status = origin.status if origin is not None else None
             member = self.doc.members[mid]
             if status not in (CHANGED, NEW):
                 if show_versions:

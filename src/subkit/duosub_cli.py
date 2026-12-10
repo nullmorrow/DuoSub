@@ -28,15 +28,20 @@ from .core.changeset import (PASSING_STATUSES, ChangesetError, apply_changes, ap
 from .core.delivery import export_inputs_sha, export_season, manifest_hash as _manifest_hash
 from .core.direction_fonts import backup_font_settings, font_name
 from .core.editor_text import editing_text
-from .core.history_backfill import load_backfill_changesets, plan_backfill, report_lines, write_backfill
+from .core.history_backfill import (
+    episode_report_lines, load_attribution, load_backfill_changesets, plan_backfill, report_lines,
+    unknown_attribution_backups, write_backfill,
+)
 from .core.ops import Editor
 from .core.readonly import ReadOnlyEpisode as _QueryEpisode, ReadOnlyProject as _QueryProject
 from .core.render_check import DIRECTIONS, KINDS, RenderCheckError, RenderCheckSettings, check_episode
 from .core.render_origin import SOURCE_TAGS_OFF, effect_from_source, run_source
 from .core.suggest import RULES as SUGGEST_RULES, suggest
+from .core.suggestions import (VERDICT_LABELS, VERDICT_NAMES, SuggestionMatch, SuggestionMatcher,
+                               episode_selector, load_suggestions)
 from .core.terms import TERMS_PATH, check_terms, load_terms, term_issue_text
-from .core.text_history import history_writer, text_stamp
-from .core.text_origin import hidden_pieces, is_tracked, original_text
+from .core.text_history import BEFORE_HISTORY_LABEL, VersionEntry, _now, _record, history_writer, text_stamp
+from .core.text_origin import is_tracked
 from .core.time_input import parse_time
 from .core.version_info import version_info
 from .core.workspace import (DOCUMENT_FILE, EPISODE_FILE, FORMAT_PROJECT, PROJECT_FILE, Episode,
@@ -70,6 +75,21 @@ def _text_versions(history, mid):
     return [record for record in history.versions(mid) if record.get("type") == "text"]
 
 
+def _writer_label(writer: str, backfilled: bool) -> str:
+    return f"{writer}（回填）" if backfilled else writer
+
+
+def _query_writer(history, member):
+    state = history.mark_state(member) if history is not None else None
+    label = None
+    if state == "before_history":
+        label = BEFORE_HISTORY_LABEL
+    elif state is not None:
+        record = history.explaining_record(member) or {}
+        label = _writer_label(history_writer(record), record.get("backfilled", False))
+    return {"state": state, "label": label}
+
+
 def _group_record(episode, row, group, history):
     doc = episode.document
     start, end = doc.group_time(group)
@@ -89,7 +109,10 @@ def _group_record(episode, row, group, history):
             "style": member.style, "layer": member.layer, "start": member.start, "end": member.end,
             "time_src": member_time_sources(member), "pos_src": member.extra.get("pos_src"),
             "text_src": stamp if isinstance(stamp, dict) else None,
-            "versions": 1 + len(_text_versions(history, member.id)) if history is not None else None,
+            "writer": _query_writer(history, member),
+            # Same count as the source panel and `history`: version 0, the earliest entry and every record.
+            "versions": len(history.version_list(member, doc, episode.sources, include_prehistory=True))
+            if history is not None and history.has_version_history else None,
             "text": editing_text(member),
             "source": sources[0] if len(sources) == 1 else sources or None, "effect": member.effect,
             "effect_from_source": effect_from_source(member, episode.sources), "overrides": member.overrides,
@@ -172,14 +195,15 @@ def _print_group(record):
           f" · {record['kind']} / {record['state']}")
     for member in record["members"]:
         lane = _LANE_LABELS.get(member["lane"], member["lane"])
-        writer = (member["text_src"] or {}).get("by") or "无"
+        stamp = (member["text_src"] or {}).get("by") or "无"
+        writer = member["writer"]["label"] or "无"
         versions = f"共 {member['versions']} 版" if member["versions"] is not None else "无修改历史"
         print(f"  {lane} {member['lang']} · {member['id']} · {member['role']} · {member['style']}"
               f" · 图层 {member['layer']} · {member['start']}–{member['end']} ms")
         print(f"    编辑文字 {_json(member['text'])}")
         print(f"    来源原文 {_json(member['source'])}")
         print(f"    时间来源 {_json(member['time_src'])} · 位置来源 {_json(member['pos_src'])}"
-              f" · 文字来源 {writer} · {versions}"
+              f" · 文字来源 {stamp} · 写入方 {writer} · {versions}"
               f" · 隐藏片段 {member['hidden']} · 覆盖项 {_json(member['overrides'])}")
         print(f"    特效 {_json(member['effect'])} · 沿用来源特效 {_json(member['effect_from_source'])}"
               f" · 不用原字幕特效 {_json(member['source_tags_off'])}")
@@ -208,35 +232,165 @@ def _history(args):
     if args.member is not None and not members:
         raise ValueError(f"这一行找不到可查修改历史的成员：{args.member}")
 
-    history = _saved_history(episode)
-    versions = [(member, _text_versions(history, member.id) if history is not None else []) for member in members]
-    if args.json:
-        print(_json({"episode": episode.id, "row": args.row, "members": [
-            {"id": member.id, "lane": member.lane, "records": records}
-            for member, records in versions
-        ]}))
-    elif history is None:
+    history = episode.text_history
+    if not args.json and not history.has_history_file:
         print("这一集还没有修改历史")
-    else:
-        batches = {record["id"]: record.get("label") for record in history.records
-                   if record.get("type") == "batch" and "id" in record}
-        for member, records in versions:
-            lane = _LANE_LABELS.get(member.lane, member.lane)
-            source, _ = original_text(member, episode.sources,
-                                      (stone for stone in doc.tombstones if stone.member == member.id),
-                                      hidden_pieces(doc, member))
-            print(f"  {lane} {member.lang} · {member.id}")
-            _print_history_line(f"    第 0 版 · 原字幕 · {source or ''}")
-            for number, record in enumerate(records, 1):
-                writer = history_writer(record)
-                batch = batches.get(record.get("batch")) or "-"
-                reason = record.get("reason") or "-"
-                at = (record.get("at") or "")[5:16].replace("T", " ") or "-"
-                _print_history_line(f"    第 {number} 版 · {writer} · {batch} · {reason} · {at} · {record['after']}")
+        return 0
+
+    reports = []
+    for member in members:
+        entries = history.version_list(member, doc, episode.sources, include_prehistory=True)
+        suggestions = history.suggestions_for(member, entries) if history.has_suggestions else {}
+        if args.json:
+            reports.append({
+                "id": member.id, "lane": member.lane, "records": _text_versions(history, member.id),
+                "versions": [_history_version(entry) for entry in entries],
+                "suggestions": [record for found in suggestions.values() for record in found],
+            })
+            continue
+        lane = _LANE_LABELS.get(member.lane, member.lane)
+        print(f"  {lane} {member.lang} · {member.id}")
+        for index, entry in enumerate(entries):
+            _print_history_version(entry)
+            for suggestion in suggestions.get(index, ()):
+                _print_history_suggestion(suggestion)
+    if args.json:
+        print(_json({"episode": episode.id, "row": args.row, "members": reports}))
     return 0
 
 
-def _backfill_report(args, plans, skipped_changesets, written):
+def _history_version(entry: VersionEntry) -> dict:
+    return {
+        "number": entry.number, "record_id": entry.record_id, "writer": entry.writer, "text": entry.text,
+        "backfilled": entry.backfilled, "evidence": entry.evidence, "batch": entry.batch_label,
+        "reason": entry.reason, "at": entry.at, "span": entry.span, "note": entry.note, "undone": entry.undone,
+    }
+
+
+def _print_history_version(entry: VersionEntry):
+    fields = [f"第 {entry.number} 版", _writer_label(entry.writer, entry.backfilled)]
+    if entry.record_id is not None:
+        when = entry.span if entry.backfilled else (entry.at or "")[5:16].replace("T", " ")
+        fields.extend((entry.batch_label or "-", entry.reason or "-", when or "-"))
+    fields.append(entry.text or "")
+    if entry.note:
+        fields.append(entry.note)
+    _print_history_line("    " + " · ".join(fields))
+
+
+def _print_history_suggestion(record):
+    verdict = record["verdict"]
+    fields = (VERDICT_LABELS[verdict], record.get("author"), record["batch"], record.get("reason"),
+              f"裁定：{VERDICT_NAMES[verdict]}", record.get("decided_by"), record.get("verdict_reason"), record["text"])
+    _print_history_line("      " + " · ".join(field for field in fields if field))
+
+
+def _suggestion_import_report(args, results, written):
+    counts = Counter(result.status for result in results)
+    totals = {status: counts[status] for status in ("matched", "duplicate", "unmatched", "conflict")}
+    if args.json:
+        report = {"entries": [result.report() for result in results], "total": totals}
+        if args.write:
+            report["written"] = written
+        print(_json(report))
+        return
+    for result in results:
+        prefix = f"{result.episode} {result.member} · "
+        if result.status == "matched":
+            verdict = VERDICT_NAMES[result.record["verdict"]]
+            detail = f"对上第 {result.version} 版 · {verdict}"
+        elif result.status == "duplicate":
+            detail = "已导入过"
+        else:
+            detail = f"对不上：{result.reason}"
+        _print_history_line(prefix + detail)
+        for entry in result.versions:
+            _print_history_line(f"  第 {entry.number} 版：{entry.text or ''}")
+    unmatched = totals["unmatched"] + totals["conflict"]
+    print(f"合计：对上 {totals['matched']}，已导入过 {totals['duplicate']}，对不上 {unmatched}")
+    if args.write:
+        print(f"已写入 {written} 条建议")
+
+
+def _history_import_suggestions(args, locks):
+    file = load_suggestions(args.file)
+    if args.write:
+        _require_project_closed(locks, args.project, episodes=())
+    project = _QueryProject.open(args.project)
+    selectors, entries = {}, {}
+    for item in file.entries:
+        selector = episode_selector(item)
+        if selector not in selectors:
+            try:
+                entry, = _episodes(project, selector)
+            except ValueError:
+                selectors[selector] = None
+            else:
+                eid = entry["id"]
+                entries[eid] = entry
+                selectors[selector] = eid
+    episode_ids = tuple(entries)
+    if args.write:
+        _require_project_closed(locks, project.root, episodes=episode_ids)
+
+    loaded, paths = {}, set()
+    root = project.root.resolve()
+    filename = str(file.path.relative_to(root) if file.path.is_relative_to(root) else file.path)
+    at = _now()
+    for eid, entry in entries.items():
+        path = _apply_paths(project, entry, writing=args.write)
+        resolved = path.resolve()
+        if resolved in paths:
+            raise ValueError("多集指向同一目录")
+        paths.add(resolved)
+        original = _episode_files(path) if args.write and (path / DOCUMENT_FILE).is_file() else None
+        episode = _QueryEpisode.open(project, path)
+        if episode.id != eid:
+            raise ValueError(f"集索引和集文件的 ID 对不上：{episode.id}")
+        if args.write and episode.document is not None and original is None:
+            raise ValueError("核对后集文件已变化，请重新试跑")
+        block = _record("suggestion_import", at, file=filename, sha256=file.sha256, batch=file.batch, count=0)
+        loaded[eid] = SuggestionMatcher(episode), original, [block]
+
+    results = []
+    for item in file.entries:
+        selector = episode_selector(item)
+        eid = selectors[selector]
+        if eid is None:
+            mid = item.get("member")
+            result = SuggestionMatch(selector, mid if isinstance(mid, str) else "", reason=f"找不到集 {selector}")
+        else:
+            matcher, _, block = loaded[eid]
+            result = matcher.match(item, at, block[0]["id"])
+            if result.record is not None:
+                block.append(result.record)
+        results.append(result)
+
+    written, attempted = 0, []
+    if args.write:
+        _require_project_closed(locks, project.root, episodes=episode_ids)
+        try:
+            for matcher, original, block in loaded.values():
+                if len(block) == 1:
+                    continue
+                episode = matcher.episode
+                _check_episode_files(episode.dir, original)
+                count = len(block) - 1
+                header = block[0]
+                header.update(count=count, batch=header["batch"] or block[1]["batch"])
+                attempted.append((episode.id, episode.dir, {_HISTORY_FILE: original[_HISTORY_FILE]}))
+                matcher.history.append_block(block)
+                written += count
+        except Exception as exc:
+            errors = _rollback_episode_files(attempted)
+            message = "建议写入失败" if errors else "建议写入失败，已撤回本次历史文件改动"
+            raise ValueError(" · ".join([message, f"{episode.id}：{exc}", *errors])) from exc
+
+    _suggestion_import_report(args, results, written)
+    return 0
+
+
+def _backfill_report(args, plans, skipped_changesets, written, unknown_backups):
     if args.json:
         episodes = [{
             "episode": plan.episode,
@@ -245,22 +399,33 @@ def _backfill_report(args, plans, skipped_changesets, written):
             "before_oldest": len(plan.before_oldest),
             "skipped_backups": [asdict(item) for item in plan.skipped_backups],
         } for plan in plans]
+        for episode, plan in zip(episodes, plans, strict=True):
+            if plan.created or args.attribution:
+                episode["created"] = plan.created
+            if args.attribution:
+                episode["attribution"] = asdict(plan.attribution)
         total = {
             "matched": sum(item["matched"] for ep in episodes for item in ep["intervals"]),
             "unmatched": sum(item["unmatched"] for ep in episodes for item in ep["intervals"]),
             "before_oldest": sum(ep["before_oldest"] for ep in episodes),
         }
+        created = sum(plan.created for plan in plans)
+        if created or args.attribution:
+            total["created"] = created
         report = {"episodes": episodes, "total": total,
                   "skipped_changesets": [asdict(item) for item in skipped_changesets]}
+        if args.attribution:
+            report["unknown_backups"] = unknown_backups
+            report["written_attributions"] = sum(plan.written_attributions for plan in plans)
         if args.write:
             report["written"] = written
         print(_json(report))
         return
 
     # Keep skipped-file diagnostics in the same positions when the streams are merged.
-    lines = iter(report_lines(plans, written if args.write else None))
+    lines = iter(report_lines(plans, written if args.write else None, unknown_backups=unknown_backups))
     for plan in plans:
-        for _ in range(len(plan.intervals) + 2):
+        for _ in episode_report_lines(plan):
             print(next(lines))
         for item in plan.skipped_backups:
             print(f"{plan.episode} 跳过备份 {item.path}：{item.reason}", file=sys.stderr)
@@ -271,6 +436,7 @@ def _backfill_report(args, plans, skipped_changesets, written):
 
 
 def _history_backfill(args, locks):
+    manifests = [load_attribution(path) for path in args.attribution]
     if args.write:
         _require_project_closed(locks, args.project, episodes=())
     project = _QueryProject.open(args.project)
@@ -294,14 +460,14 @@ def _history_backfill(args, locks):
             raise ValueError(f"集索引和集文件的 ID 对不上：{episode.id}")
         if args.write and episode.document is not None and original is None:
             raise ValueError("核对后集文件已变化，请重新试跑")
-        prepared.append((episode, plan_backfill(episode, changesets), original))
+        prepared.append((episode, plan_backfill(episode, changesets, manifests), original))
 
     written, attempted = 0, []
     if args.write:
         _require_project_closed(locks, project.root, episodes=episode_ids)
         try:
             for episode, plan, original in prepared:
-                if not (plan.before_oldest or any(interval.records for interval in plan.intervals)):
+                if not plan.has_records:
                     continue
                 _check_episode_files(episode.dir, original)
                 attempted.append((episode.id, episode.dir, {_HISTORY_FILE: original[_HISTORY_FILE]}))
@@ -311,7 +477,8 @@ def _history_backfill(args, locks):
             message = "回填写入失败" if errors else "回填写入失败，已撤回本次历史文件改动"
             raise ValueError(" · ".join([message, f"{episode.id}：{exc}", *errors])) from exc
 
-    _backfill_report(args, [plan for _, plan, _ in prepared], changesets.skipped, written)
+    plans = [plan for _, plan, _ in prepared]
+    _backfill_report(args, plans, changesets.skipped, written, unknown_attribution_backups(manifests, plans))
     return 0
 
 
@@ -674,9 +841,9 @@ def _check_episode_files(path, original):
         raise ValueError("核对后集文件已变化，请重新试跑")
 
 
-def _backup_episode(episode, original, label):
+def _backup_episode(episode, original, label, *, before_copy=None):
     _check_episode_files(episode.dir, original)
-    backup = episode.backup(label)
+    backup = episode.backup(label) if before_copy is None else episode.backup(label, before_copy=before_copy)
     if backup.read_bytes() != original[DOCUMENT_FILE]:
         raise ValueError("备份与已核对的文档不符，请重新试跑")
     return backup
@@ -1123,8 +1290,8 @@ def main(argv=None) -> int:
     query.add_argument("--no-export", action="store_true", help="省略导出的 ASS 行")
     query.add_argument("--direction", choices=("traditional", "simplified"), help="覆盖工程的中文导出方向")
     query.add_argument("--limit", type=_positive_int, default=20, help="文字查询最多返回的组数")
-    history = commands.add_parser("history", help="列出一行的文字版本，或从备份回填",
-                                  epilog="从备份和变更单回填请用 history backfill --help。")
+    history = commands.add_parser("history", help="列出一行的文字版本和建议，或写入历史记录",
+                                  epilog="回填请用 history backfill --help，导入建议请用 history import-suggestions --help。")
     history.add_argument("project", type=Path, help="包含 subkit-project.json 的 .DuoSub 工程目录")
     history.add_argument("--episode", required=True, metavar="E", help="集号")
     history.add_argument("--row", required=True, type=_positive_int, metavar="N", help="列表行号，从 1 开始")
@@ -1197,13 +1364,22 @@ def main(argv=None) -> int:
     backfill.add_argument("--episode", metavar="E", help="集号，省略时试跑或回填所有集")
     backfill.add_argument("--changesets", nargs="+", action="extend", type=Path, default=[], metavar="DIR",
                           help="递归查找变更单的目录，可指定多个")
+    backfill.add_argument("--attribution", action="append", type=Path, default=[], metavar="FILE",
+                          help="归属清单，可重复指定")
     backfill.add_argument("--write", action="store_true", help="关闭目标工程后写入，默认只试跑")
     backfill.add_argument("--json", action="store_true", help="输出 JSON 报告")
     backfill.set_defaults(command="history-backfill")
-    if argv[:2] == ["history", "backfill"]:
-        args = backfill.parse_args(argv[2:])
-    elif argv[:3] == ["history", "--json", "backfill"]:
-        args = backfill.parse_args(["--json", *argv[3:]])
+    imports = argparse.ArgumentParser(prog=f"{history.prog} import-suggestions", description="导入文字建议")
+    imports.add_argument("project", type=Path, help="包含 subkit-project.json 的 .DuoSub 工程目录")
+    imports.add_argument("file", type=Path, help="建议 JSON 文件")
+    imports.add_argument("--write", action="store_true", help="关闭目标工程后写入，默认只试跑")
+    imports.add_argument("--json", action="store_true", help="输出 JSON 报告")
+    imports.set_defaults(command="history-import-suggestions")
+    history_parsers = {"backfill": backfill, "import-suggestions": imports}
+    if argv[:1] == ["history"] and len(argv) > 1 and argv[1] in history_parsers:
+        args = history_parsers[argv[1]].parse_args(argv[2:])
+    elif argv[:2] == ["history", "--json"] and len(argv) > 2 and argv[2] in history_parsers:
+        args = history_parsers[argv[2]].parse_args(["--json", *argv[3:]])
     else:
         args = parser.parse_args(argv)
 
@@ -1218,7 +1394,8 @@ def main(argv=None) -> int:
         return 0
 
     write_commands = {"apply": (apply, _apply), "restore": (restore, _restore), "fonts": (fonts, _fonts),
-                      "history-backfill": (backfill, _history_backfill)}
+                      "history-backfill": (backfill, _history_backfill),
+                      "history-import-suggestions": (imports, _history_import_suggestions)}
     if args.command in write_commands:
         command, handler = write_commands[args.command]
         locks = set()

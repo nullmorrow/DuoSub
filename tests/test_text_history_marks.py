@@ -239,7 +239,8 @@ class TextHistoryMarks(unittest.TestCase):
 
     def test_no_history_file_and_no_batches_restore_the_filter(self):
         w = self.window
-        self.assertEqual(GroupFilter.MODES[-4:], ("只看改过的行", "只看手改的行", "只看手改被覆盖的行", "只看某一批改的…"))
+        self.assertEqual(GroupFilter.MODES[-5:], ("只看改过的行", "只看手改的行", "只看手改被覆盖的行",
+                                                  "只看有未采纳建议的行", "只看某一批改的…"))
         first = self.member("你好啊")
         w._on_text(first.id, "你好呀")
         self.assertFalse(self.history.path.exists())

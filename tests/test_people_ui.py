@@ -65,7 +65,7 @@ class PeopleUI(unittest.TestCase):
             self.doc.groups[0].members.append(mid)
         self.episode = SimpleNamespace(id="people-ui", dir=root, document=self.doc, sources={}, save=Mock(),
             reading_engine=lambda: self.project.reading_engine(episode="people-ui"))
-        self.episode.text_history = Mock(has_records=False)
+        self.episode.text_history = Mock(has_records=False, has_suggestions=False)
         self.episode.reset_text_history = Mock()
         self.session = EpisodeSession(self.project, self.episode)
         self.session.request_preview = Mock()

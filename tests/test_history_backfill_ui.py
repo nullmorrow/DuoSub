@@ -10,7 +10,7 @@ from tests import test_help as ui
 
 from PySide6.QtCore import QSettings, QTimer, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QFileDialog, QMessageBox
+from PySide6.QtWidgets import QFileDialog, QLabel, QMessageBox
 
 from subkit.core.changeset import apply_changes, changeset_backup_label, load_changeset
 from subkit.core.history_backfill import plan_backfill, write_backfill
@@ -115,6 +115,17 @@ class HistoryBackfillUI(unittest.TestCase):
         with patch.object(QFileDialog, "getExistingDirectory", return_value=str(path)):
             dialog.add_folder.click()
 
+    def manifest(self, *intervals):
+        path = self.project.root / "归属清单.json"
+        path.write_text(json.dumps({
+            "format": "duosub-attribution", "version": 1, "tool": "校对脚本", "intervals": intervals,
+        }, ensure_ascii=False), encoding="utf-8")
+        return path.resolve()
+
+    def choose_manifest(self, dialog, path):
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(path), "")):
+            dialog.choose_manifest.click()
+
     def assert_unchanged_documents(self):
         self.assertEqual([path.read_bytes() for path in self.document_paths], self.documents)
 
@@ -122,7 +133,8 @@ class HistoryBackfillUI(unittest.TestCase):
         self.assertIsNone(self.app.overrideCursor())
         self.assertEqual(dialog.progress.text(), "")
         self.assertEqual(dialog.close_button.text(), "关闭")
-        for control in (dialog.dry_run, dialog.current, dialog.season, dialog.folders, dialog.add_folder):
+        for control in (dialog.dry_run, dialog.current, dialog.season, dialog.folders,
+                        dialog.add_folder, dialog.choose_manifest):
             self.assertTrue(control.isEnabled())
         self.assertFalse(dialog.write.isEnabled())
 
@@ -132,7 +144,7 @@ class HistoryBackfillUI(unittest.TestCase):
         i = next(i for i, item in enumerate(menus) if item.text() == "原字幕修正")
         menu = menus[i + 1]
         self.assertEqual((menu.text(), menu.property("help_anchor")), ("修改历史", "text-history-backfill"))
-        self.assertEqual(menu.menu().actions(), [action])
+        self.assertEqual(menu.menu().actions(), [action, self.window.action_hub.action("tools.record_rejected")])
         self.assertEqual(action.property("help_anchor"), "text-history-backfill")
         self.assertEqual(action.statusTip(), "按备份和变更单补出开始留痕之前的修改历史，只加记录，不改字幕。")
         self.assertFalse(action.isEnabled())
@@ -145,8 +157,10 @@ class HistoryBackfillUI(unittest.TestCase):
             if isinstance(dialog, view.HistoryBackfillDialog):
                 try:
                     seen.append((dialog.windowTitle(), dialog.current.text(), dialog.current.isChecked(),
-                                 dialog.dry_run.isDefault(), dialog.report.isReadOnly()))
-                    QTest.keyClick(dialog, Qt.Key.Key_F1)
+                                 dialog.dry_run.isDefault(), dialog.report.isReadOnly(),
+                                 "归属清单：" in [label.text() for label in dialog.findChildren(QLabel)]))
+                    dialog.choose_manifest.setFocus()
+                    QTest.keyClick(dialog.choose_manifest, Qt.Key.Key_F1)
                 finally:
                     dialog.close_button.click()
             else:
@@ -156,7 +170,7 @@ class HistoryBackfillUI(unittest.TestCase):
             QTimer.singleShot(0, check_dialog)
             action.trigger()
             opened.assert_called_once_with("text-history-backfill")
-        self.assertEqual(seen, [("从备份和变更单回填", "当前集（S01E01）", True, True, True)])
+        self.assertEqual(seen, [("从备份和变更单回填", "当前集（S01E01）", True, True, True, True)])
         job = Mock()
         with patch.object(ui.mw.job_pool, "start") as start:
             self.window._start_episode_job(job)
@@ -263,6 +277,119 @@ class HistoryBackfillUI(unittest.TestCase):
             other = self.dialog(add_folder=False, settings=settings)
         self.assertEqual(other.folders.count(), 0)
 
+    def test_manifest_picker_persists_per_project_and_invalidates_dry_run(self):
+        manifest = self.manifest()
+        dialog = self.dialog(add_folder=False)
+        self.assertEqual(dialog.manifest_label.text(), "（未选）")
+        self.assertEqual((dialog.choose_manifest.text(), dialog.clear_manifest.text()), ("选择…", "清除"))
+        self.assertFalse(dialog.clear_manifest.isEnabled())
+
+        dialog.dry_run.click()
+        self.assertTrue(dialog.write.isEnabled())
+        self.choose_manifest(dialog, "")
+        self.assertTrue(dialog.write.isEnabled())
+        self.choose_manifest(dialog, manifest)
+        self.assertEqual(dialog.manifest_label.text(), str(manifest))
+        self.assertTrue(dialog.clear_manifest.isEnabled())
+        self.assertTrue(dialog.empty_folders.isHidden())
+        self.assertFalse(dialog.write.isEnabled())
+
+        self.settings.sync()
+        settings = QSettings(self.settings.fileName(), QSettings.Format.IniFormat)
+        reopened = self.dialog(add_folder=False, settings=settings)
+        self.assertEqual(reopened.manifest_label.text(), str(manifest))
+        self.assertFalse(reopened.write.isEnabled())
+        different = Project.create(self.folder.parent / "另一个工程", "另一个工程")
+        with patch.object(self.window.session, "project", different):
+            other = self.dialog(add_folder=False, settings=settings)
+        self.assertEqual(other.manifest_label.text(), "（未选）")
+
+        reopened.dry_run.click()
+        self.assertTrue(reopened.write.isEnabled())
+        reopened.clear_manifest.click()
+        self.assertEqual(reopened.manifest_label.text(), "（未选）")
+        self.assertFalse(reopened.clear_manifest.isEnabled())
+        self.assertFalse(reopened.write.isEnabled())
+        self.assertFalse(reopened.empty_folders.isHidden())
+        settings.sync()
+        self.assertEqual(self.dialog(add_folder=False).manifest_label.text(), "（未选）")
+        self.assertFalse(any(path.exists() for path in self.history_paths))
+        self.assert_unchanged_documents()
+
+    def test_manifest_dry_run_and_write_share_core_report(self):
+        manifest = self.manifest(
+            {"backup": "复核前", "batch": "校对", "lines": [
+                {"episode": "S01E01", "member": "other", "after": "另改稿"},
+                {"episode": "S01E01", "group": "first", "lane": "translation"},
+            ]},
+            {"backup": "变更单前-初校", "batch": "初校批次", "scope": "interval"},
+            {"backup": "未存", "batch": "缺失", "scope": "interval"},
+        )
+        dialog = self.dialog()
+        self.choose_manifest(dialog, manifest)
+        expected_report = (EPISODE + "  归属：1 条（对上清单 1）；点名但这一段没改 1；已对上变更单不覆盖 1\n"
+                           "    点名但这一段没改：S01E01 · first · translation\n" + TOTAL
+                           + "\n归属合计：1 条；点名但这一段没改 1；已对上变更单不覆盖 1"
+                             "\n清单里的备份「未存」在工程里找不到")
+        dialog.dry_run.click()
+        self.assertEqual(dialog.report.toPlainText(), expected_report)
+        self.assertTrue(dialog.write.isEnabled())
+        self.assertFalse(any(path.exists() for path in self.history_paths))
+
+        dialog.write.click()
+        self.assertEqual(dialog.report.toPlainText(), expected_report + "\n已写入 3 条回填记录\n已写入 1 条归属记录")
+        history = self.window.session.episode.text_history
+        member = self.window.session.doc.members["other"]
+        self.assertEqual(history.mark_state(member), "tool")
+        current = self.history_paths[0].read_bytes()
+        attr, = [entry for entry in map(json.loads, current.splitlines()) if entry.get("type") == "attribution"]
+        self.assertEqual((attr["member"], attr["evidence"]), ("other", "list_text"))
+        self.assertEqual(history.record(attr["target"])["by"], "unknown")
+        dialog.dry_run.click()
+        self.assertFalse(dialog.write.isEnabled())
+        self.assertEqual(self.history_paths[0].read_bytes(), current)
+        self.assertFalse(self.history_paths[1].exists())
+        self.assert_unchanged_documents()
+
+    def test_cancel_attribution_only_write_preserves_first_episode_and_refreshes_marks(self):
+        dialog = self.dialog()
+        dialog.season.click()
+        dialog.dry_run.click()
+        dialog.write.click()
+        histories = [path.read_bytes() for path in self.history_paths]
+        manifest = self.manifest({"backup": "复核前", "batch": "校对", "scope": "interval"})
+        self.choose_manifest(dialog, manifest)
+        dialog.dry_run.click()
+        self.assertEqual(dialog.report.toPlainText().count("  归属：1 条（按批次归属 1）"), 2)
+        self.assertIn("归属合计：2 条", dialog.report.toPlainText())
+        self.assertTrue(dialog.write.isEnabled())
+        self.assertEqual([path.read_bytes() for path in self.history_paths], histories)
+
+        self.cancel_between_episodes(dialog, write_backfill, "正在写入 S01E02（2／2）…")
+        self.assertEqual(dialog.report.toPlainText(), "已取消：已写入 0 条回填记录，1 条归属记录（1 集），其余没有写入。")
+        first = self.history_paths[0].read_bytes()
+        self.assertTrue(first.startswith(histories[0]))
+        self.assertIn(b'"type":"attribution"', first[len(histories[0]):])
+        self.assertEqual(self.history_paths[1].read_bytes(), histories[1])
+        self.assertEqual(self.window.model.index(1, C_CN).data(ORIGIN_ROLE), ("changed", "tool"))
+        self.assert_unchanged_documents()
+
+    def test_invalid_manifest_prevents_write_and_restores_controls(self):
+        manifest = self.manifest({"backup": "复核前", "batch": "校对", "scope": "interval"})
+        dialog = self.dialog()
+        self.choose_manifest(dialog, manifest)
+        dialog.season.click()
+        dialog.dry_run.click()
+        self.assertTrue(dialog.write.isEnabled())
+        manifest.write_text("!", encoding="utf-8")
+
+        with patch.object(QMessageBox, "warning", side_effect=lambda *_: self.assert_idle(dialog)) as warning:
+            dialog.write.click()
+        warning.assert_called_once_with(dialog, "从备份和变更单回填", f"回填失败：无法识别的归属清单：{manifest}")
+        self.assertTrue(dialog.clear_manifest.isEnabled())
+        self.assertFalse(any(path.exists() for path in self.history_paths))
+        self.assert_unchanged_documents()
+
     def test_skipped_backups_and_changesets_are_appended_to_report(self):
         backup = self.episodes[0].dir / "journal" / "backups" / "document-20240103-损坏.json"
         bad_changeset = self.folder / "损坏.json"
@@ -282,7 +409,8 @@ class HistoryBackfillUI(unittest.TestCase):
                              self.app.overrideCursor().shape(),
                              [button.isEnabled() for button in (dialog.dry_run, dialog.write, dialog.current,
                                                                 dialog.season, dialog.folders, dialog.add_folder,
-                                                                dialog.remove_folder)]))
+                                                                dialog.remove_folder, dialog.choose_manifest,
+                                                                dialog.clear_manifest)]))
             dialog.close_button.click()
 
         def first(*args):
@@ -294,7 +422,7 @@ class HistoryBackfillUI(unittest.TestCase):
         with patch.object(view, target, side_effect=first) as doing:
             (dialog.write if target == "write_backfill" else dialog.dry_run).click()
         doing.assert_called_once()
-        self.assertEqual(observed, [(expected_progress, "取消", Qt.CursorShape.WaitCursor, [False] * 7)])
+        self.assertEqual(observed, [(expected_progress, "取消", Qt.CursorShape.WaitCursor, [False] * 9)])
         self.assert_idle(dialog)
 
     def test_cancel_dry_run_keeps_both_episodes_untouched(self):

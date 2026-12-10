@@ -57,7 +57,7 @@ from .views.shift_groups import ShiftGroupsDialog
 from .views.group_times import GroupTimesDialog
 from .views.check_result import CheckResultDialog, reanalyze_text
 from .views.group_editor import GroupEditor
-from .views.group_table import (BATCH_ONLY, MANUAL_MARK_COLOR, UNKNOWN_MARK_COLOR, GroupFilter,
+from .views.group_table import (BATCH_ONLY, MANUAL_MARK_COLOR, SUGGESTIONS_ONLY, UNKNOWN_MARK_COLOR, GroupFilter,
                                 GroupTable, GroupTableModel, conversion_reasons, set_action_reason,
                                 sign_conversion_reason)
 from .views.autotime import AutoTimeResultDialog, EpisodeAutoProcessDialog, busy as autotime_busy
@@ -409,6 +409,7 @@ class MainWindow(QMainWindow):
         self.editor.position.actionRequested.connect(self._position_row_action)
         self.source.groupRequested.connect(lambda gid: self.select_group(gid, seek=True))
         self.source.revertRequested.connect(self._revert_text_version)
+        self.source.adoptRequested.connect(self._adopt_text_suggestion)
         self.source.keepToolRequested.connect(self._keep_tool_version)
         geo = self.settings.value("geometry")
         if geo is not None:
@@ -843,6 +844,10 @@ class MainWindow(QMainWindow):
         self.act_brackets = self._act(correction, "tools.brackets_to_text", self.brackets_to_text)
         history = self._menu(m, "修改历史", "text-history-backfill")
         self._act(history, "tools.history_backfill", self._history_backfill).setEnabled(self.session is not None)
+        self.act_record_rejected = self._act(history, "tools.record_rejected")
+        self.act_record_rejected.setCheckable(True)
+        self.act_record_rejected.setChecked(self.settings.value("history/record_rejected", True, type=bool))
+        self.act_record_rejected.toggled.connect(lambda checked: self.settings.setValue("history/record_rejected", checked))
         m.addSeparator()
         self._act(m, "tools.tablet", self._tablet_dialog)
         self._act(m, "tools.shortcuts", self._shortcuts_dialog)
@@ -3411,7 +3416,8 @@ class MainWindow(QMainWindow):
         try:
             raw = Path(path).read_bytes()
             dialog = ChangesetReviewDialog(session, parse_changeset(raw.decode("utf-8")), self,
-                                           changeset_sha=sha256(raw).hexdigest())
+                                           changeset_sha=sha256(raw).hexdigest(),
+                                           record_rejected=self.act_record_rejected.isChecked)
         except (OSError, ValueError) as exc:
             self._help_message("changeset", QMessageBox.warning, APP_NAME, f"无法导入变更单：{exc}")
             return
@@ -3421,6 +3427,7 @@ class MainWindow(QMainWindow):
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         dialog.finished.connect(self._close_changeset_review)
         dialog.jumpRequested.connect(self._jump_changeset)
+        dialog.suggestionRecorded.connect(self._suggestions_changed)
         dialog.manualOverwritten.connect(self._show_manual_overwrites)
         dialog.show()
         dialog.raise_()
@@ -3586,6 +3593,29 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(result.message, 8000)
             if self.watch_mode:
                 self.player.message(result.message, 2500)
+
+    def _adopt_text_suggestion(self, member_id: str, suggestion_id: str) -> None:
+        session = self.session
+        if session is None:
+            return
+        adopted = False
+
+        def adopt() -> None:
+            nonlocal adopted
+            adopted = session.editor.adopt_suggestion(member_id, suggestion_id, history=session.episode.text_history)
+
+        if self._edit(adopt) and adopted:
+            self.statusBar().showMessage("已改用建议（可撤销）", 8000)
+
+    def _suggestions_changed(self, gid: str) -> None:
+        if self.proxy.mode == SUGGESTIONS_ONLY:
+            with QSignalBlocker(self.table):
+                self.proxy.set_mode(SUGGESTIONS_ONLY)
+        if self.current_gid == gid:
+            if not self.watch_mode or self.source.isVisible():
+                self.source.show_group(self.session.doc.group(gid))
+            else:
+                self._source_pending = True
 
     def _keep_tool_version(self, member_id: str, record_id: str) -> None:
         session = self.session

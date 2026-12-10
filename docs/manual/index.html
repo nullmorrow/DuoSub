@@ -85,7 +85,7 @@ mark { background: var(--mark); color: inherit; }
 <div class="layout">
 <nav>
   <div class="brand">双语字幕工坊</div>
-  <div class="ver">DuoSub · 使用说明 · 对应版本 0.34.8</div>
+  <div class="ver">DuoSub · 使用说明 · 对应版本 0.34.9</div>
   <input id="q" type="search" placeholder="搜索功能、按键…（例如：读音、K、F10）" autocomplete="off">
   <ol id="toc">
     <li><a href="#start">快速开始</a></li>
@@ -403,19 +403,24 @@ mark { background: var(--mark); color: inherit; }
       <li>「只看改过的行」：有改过或新增行的组。</li>
       <li>「只看手改的行」：现在的字是你手改的组。</li>
       <li>「只看手改被覆盖的行」：手改的字被工具盖掉、还没处理的组。</li>
+      <li>「只看有未采纳建议的行」：至少有一行还有<a href="#text-history-suggestions">未采纳的建议</a>可改用的组。</li>
       <li>「只看某一批改的…」：先在弹出的窗口里选一批（比如一份变更单；按时间从新到旧，写着批次名、作者或写入方和时间），只列出现在的字是这一批写的组，筛选框随后显示「只看「批次名」改的行」。这一集还没有按批写入的修改时提示「这一集还没有按批写入的修改」。</li>
     </ul></li>
-  <li id="text-history-baseline"><b>对比基准</b>：<span class="menu">视图 → 改动记号 → 对比基准</span> 默认是「原字幕」。选「某一批之前…」并选一批后，列表竖线、上面四种筛选、观剧模式的记号和「←／→ 只走改过的行」都改成和这一批写入之前的文字比较：只标出从这一批开始又改过的行，这之后补出来的行算新增。适合看一份变更单写入后又改了哪些。状态栏显示「对比基准：「批次名」之前」，菜单项显示「「批次名」之前…」，再选一次可换一批。悬停提示、组编辑区和原文面板仍对照原字幕。对比基准不保存，换集或关闭工程后回到「原字幕」。</li>
+  <li id="text-history-baseline"><b>对比基准</b>：<span class="menu">视图 → 改动记号 → 对比基准</span> 默认是「原字幕」。选「某一批之前…」并选一批后，列表竖线、按改字、写入方和批次筛选的结果、观剧模式的记号和「←／→ 只走改过的行」都改成和这一批写入之前的文字比较：只标出从这一批开始又改过的行，这之后补出来的行算新增。适合看一份变更单写入后又改了哪些。状态栏显示「对比基准：「批次名」之前」，菜单项显示「「批次名」之前…」，再选一次可换一批。悬停提示、组编辑区和原文面板仍对照原字幕。对比基准不保存，换集或关闭工程后回到「原字幕」。</li>
   <li><b>组编辑区</b>：改过的那一行，输入框下方有一行灰字「原字幕：…」，太长时省略，鼠标停上去看全文；有修改历史时末尾加「共 n 版」。开始留痕之前就改过的行显示「改过 · 来源不详（开始留痕之前）　原字幕：…」。新增的行显示「新增的行（原字幕里没有）」。改过又改回原字幕的行显示「原字幕：…　共 n 版」。单击这一行打开<a href="#review">原文</a>面板。</li>
   <li id="text-history-versions"><b>原文面板</b>：当前组有改过或新增的行时，最上面逐行对照「现在」和「原字幕」：打进去的字加绿色下划线，删掉的字是红色删除线，隐藏的字是橙色下划线。有修改历史时，接着列出这一行的版本「版本（共 n 版）」：
     <ul>
-      <li>第 0 版是原字幕，之后每次改字一版，写着写入方、批次、理由和时间，再列出这一版的文字：比上一版加的字绿色下划线，删的字红色删除线。</li>
+      <li>第 0 版是原字幕，后续版本写着写入方、批次、理由和时间。比上一版加的字有绿色下划线，删的字有红色删除线。回填版本显示备份区间，通常是两份备份之间，也可能是最早的备份之前或最后一份备份之后。</li>
+      <li>一版的文字虽有变化，但仍全部来自原文时，附灰色斜体说明「没有改字：这一步改的是这一行包含哪几句原文（分组、拼接或挪行）」。这一版的文字等于第 0 版时，说明末尾再加「；和原字幕相同」。</li>
       <li>撤销掉的版本是灰色，后面写「（已撤销）」。</li>
       <li>拆句、合并、挪动分界和整集重新合并的地方各有一行灰色斜体说明：「在这里拆成两行」「和下一行合并」「从第 N 行移入」「整集重新合并之前」。</li>
-      <li>开始留痕之前就改过的行，第 1 版是「来源不详（开始留痕之前）」，记的是开始留痕时的文字。</li>
+      <li>开始留痕之前就改过的行，可以有一版用来显示最早能看到的文字。开头的记录来自回填时，这一版标为「最早的备份里」；开头是留痕后的记录时，标为「来源不详（开始留痕之前）」。</li>
       <li>改过又改回原字幕的行显示「现在与原字幕相同」和它的版本。</li>
     </ul></li>
   <li id="text-history-revert"><b>退回</b>：原文面板里不是当前文字的版本后面有「退回到这一版」，单击就把这一行换回那一版的文字（「来源不详（开始留痕之前）」那一版没有这个链接）。退回算一次手改，<kbd>Ctrl+Z</kbd> 可撤销。能找回原来的字时，退回后它们仍算原字幕的字：退回到第 0 版，这一行就不再标改过。原来的字已经用在别的行，或者这一版只记下了文字，就按文字退回，打回去的字算新打的，状态栏说明原因，如「原字已在第 3 行，按文字退回」。</li>
+  <li id="text-history-suggestions"><b>未采纳的建议</b>：建议是留给以后复核的改字意见。原文面板把它列在所针对的文字版本下，列出提出者、批次、理由、裁定及文字差异。改写后采纳的建议也保留原文，能对上后来写入的版本时显示「改写后写入的是第 n 版」。即使现在与原字幕相同，有建议的行也会显示版本和建议。版本数之外另计可改用的建议，可用「只看有未采纳建议的行」逐组查看。
+    <p>点「改用这一版」将建议的文字写成一次手改，状态栏显示「已改用建议（可撤销）」。原建议旁显示「已改用（第 n 版）」。按 <kbd>Ctrl+Z</kbd> 一次恢复原来的文字和「改用这一版」链接，<kbd>Ctrl+Y</kbd> 可重做。</p>
+    <p><span class="menu">工具 → 修改历史 → 驳回变更单条目时记成未采纳的建议</span> 默认勾选，设置记在本机。驳回含文字改动的条目时，如果预期文字能对上一版，就把条目记在那一版下面。针对尚未保存的版本时，建议随下次保存写入修改历史，也能随自动保存恢复。选中这个菜单项时按 <kbd>F1</kbd> 打开本节。成批已有裁定的建议可用 <a href="#cli-suggestions"><code>history import-suggestions</code></a> 导入。</p></li>
   <li id="text-history-overwrite"><b>工具盖掉手改</b>：工具写的字要盖掉你手改的行时，照常写入，但会提醒：
     <ul>
       <li><a href="#changeset">导入变更单（逐条批准）</a>：这样的条目状态写「待确认 · 手改」，说明是「这一行现在是你手改的文字（12-10 18:01），写入会覆盖它」。批准照常写入，之后状态栏提示「N 行覆盖了你的手改（筛选：手改被覆盖）」。</li>
@@ -436,9 +441,25 @@ mark { background: var(--mark); color: inherit; }
     <ul>
       <li>相邻两份备份之间改过的行各补一条。备份名是「变更单前-批次名」、而且这处改动和那份变更单里的一条一字不差时，记作工具「改动集」，带上作者、批次、理由和把握程度。</li>
       <li>对不上的记作「来源不详」，写明「在「批次名」这一批前后，来源不详（可能是手改或其他工具）」。</li>
-      <li>最早的备份之前就改过的行补一条「最早的备份之前，来源不详」。</li>
+      <li>最早的备份之前就改过的行补一条「最早的备份之前，来源不详」。最早的备份里已经新增的行也回填，计入这里的「来源不详」。备份区间里新出现的行会回填，并单独计为「新建的行」。</li>
     </ul>
-    回填不会把任何改动算成手改，也不改字幕本身，导出不变。选「当前集」或「整季」，添加变更单所在的文件夹（按工程记在本机），先点「试跑」看每一批对上和对不上的条数，再点「写入」。再回填一次只补新的，不会重复。补出来的版本在原文面板里写作「回填 · 写入方」，排在开始留痕之后的版本前面；「只看某一批改的…」和对比基准也能选回填出来的变更单批次。命令行用 <code>history backfill</code>，见<a href="#cli">命令行</a>。</li>
+    <p>选「当前集」或「整季」，按需添加变更单所在的文件夹。文件夹下方的「归属清单：」默认显示「（未选）」，用「选择…」打开清单文件，用「清除」取消选择。文件夹和清单路径都按工程记在本机。先点「试跑」看每批的回填和归属结果，再点「写入」。选取或清除清单后需要重新试跑。对话框中按 <kbd>F1</kbd> 可打开本节。</p>
+    <p>文字差异仍来自备份链，归属清单只给来源不详的回填记录补写入方、批次和理由。清单不能凭空生成改动或版本，已经对上变更单的记录照原样保留。回填和归属都只追加历史记录，字幕和导出不变，同一份清单再用一次不会重复写入。</p>
+    <p>工具归属显示「按批次归属」，选整段时显示「按批次归属（整段）」。清单给了改后文字且与备份记录相同时显示「对上清单」。写入方为 <code>unknown</code> 时仍显示「来源不详」。试跑报告列出归属条数、点名但这一段没改的行、保留的变更单匹配和更改归属的条数，有找不到的备份也会提示。补出来的版本在原文面板里写作「回填 · 写入方」，排在开始留痕之后的版本前面。「只看某一批改的…」和对比基准也能选回填出来的批次。</p>
+    <p id="attribution-format"><b>归属清单格式</b>。用 UTF-8 JSON 编写。</p>
+    <table>
+      <thead><tr><th>位置</th><th>字段</th><th>含义</th></tr></thead>
+      <tbody>
+        <tr><td>顶层</td><td><code>format</code>、<code>version</code>、<code>intervals</code></td><td>分别填 <code>duosub-attribution</code>、<code>1</code> 和归属区间列表。</td></tr>
+        <tr><td>顶层或每个区间</td><td><code>author</code>、<code>tool</code></td><td>可省略。顶层提供作者和工具名的默认值，区间可覆盖。</td></tr>
+        <tr><td>每个区间</td><td><code>backup</code>、<code>batch</code>、<code>episodes</code></td><td>备份标签或完整文件名和批次名必填。填「（最早的备份之前）」可指最早备份前的记录。可用 <code>episodes</code> 为区间指定适用集号列表。</td></tr>
+        <tr><td>每个区间</td><td><code>by</code>、<code>scope</code>、<code>lines</code></td><td><code>by</code> 只能填 <code>tool</code>（默认）或 <code>unknown</code>。<code>scope</code> 默认 <code>listed</code>，只按 <code>lines</code> 里点名的行归属，至少填一条。写 <code>interval</code> 时，按整个区间归属，忽略 <code>lines</code>。</td></tr>
+        <tr><td>每条点名的行</td><td><code>episode</code>、<code>member</code> 或 <code>group</code> ＋ <code>lane</code></td><td>集号必填，定位用成员 ID，或组 ID 加栏位（<code>original</code> 原文、<code>translation</code> 译文）。</td></tr>
+        <tr><td>每条点名的行</td><td><code>neighbours</code>、<code>after</code></td><td>可省略。<code>neighbours: true</code> 还匹配区间结束时前后最近的各一个有同栏字幕的组。<code>after</code> 填改后文字，用于核对「对上清单」。</td></tr>
+        <tr><td>区间或每条点名的行</td><td><code>reason</code></td><td>可省略。优先采用行的理由，其次用区间的理由。</td></tr>
+      </tbody>
+    </table>
+    <p>命令行用 <code>history backfill</code>，每份清单用一个 <code>--attribution FILE</code>，可重复指定。见<a href="#cli">命令行</a>。</p></li>
   <li id="text-history-file"><b>修改历史存在哪里</b>：每集一个 <code>episodes/集号/history.jsonl</code>，按 <kbd>Ctrl+S</kbd> 保存时一起写入，只往后加，不改旧记录。改过的行在 <code>document.json</code> 里多一个来源标记 <code>text_src</code>。导出、检查和成品清单都不读这两样，导出的字幕不变。打开一集只看不改，不会生成这个文件。撤销只在内存里，修改历史不靠它，关掉 DuoSub 后仍在。DuoSub 没正常关闭时，没保存的修改历史和<a href="#save">自动保存</a>一起恢复或丢弃（存在 <code>journal/history-autosave.jsonl</code>）。命令行可用 <code>query</code> 看一行的写入方和版本数，用 <code>history</code> 列出各个版本，见<a href="#cli">命令行</a>。</li>
   <li>记号随当前文字计算，撤销后马上跟着变。</li>
 </ul>
@@ -1286,9 +1307,10 @@ mark { background: var(--mark); color: inherit; }
 <p>在 DuoSub 程序目录下运行 <code>python -m subkit.duosub_cli 命令</code>，并将 <code>src</code> 放进 <code>PYTHONPATH</code>。只读操作和试跑都可在 DuoSub 开着时运行，只读取已保存的工程。</p>
 <ul>
   <li><code>version</code> 显示 DuoSub 版本、提交号、有没有未提交的改动和源码指纹。</li>
-  <li><code>query 工程 --episode E04 --row 62</code> 查一组。也可按 <code>--group</code> 组 ID、<code>--member</code> 成员 ID、<code>--time 1:31.82</code> 或 <code>--text 文字</code> 查。结果包括编辑文字、来源原文、样式、角色、原文或译文栏、时间及来源、特效栏、覆盖项、「不用原字幕特效」开关和最终导出的字幕行。同时给行号和组 ID 时，两者对不上就报错。每个成员还有文字来源 <code>text_src</code>（如 <code>{"by": "tool", "v": "h_…"}</code>：<code>by</code> 是 <code>manual</code>、<code>tool</code>、<code>restore</code> 或 <code>unknown</code>，<code>v</code> 是修改历史里的记录号；没有来源标记为 <code>null</code>）和版本数 <code>versions</code>（含原字幕那一版；这一集没有修改历史时为 <code>null</code>），人读结果写作「文字来源 tool · 共 2 版」。</li>
-  <li><code>history 工程 --episode E04 --row 62</code> 只读列出一组各行的文字版本，和<a href="#text-history-versions">原文面板</a>的版本列表一致：「第 0 版 · 原字幕 · …」，之后每版写着写入方、批次、理由、时间和文字。<code>--member</code> 只列一个成员，<code>--json</code> 输出原始记录。这一集没有修改历史时提示「这一集还没有修改历史」。</li>
-  <li><code>history backfill 工程 [--episode E] [--changesets 文件夹 ...] [--write] [--json]</code> 按备份和变更单<a href="#text-history-backfill">回填</a>开始留痕之前的修改历史，省略 <code>--episode</code> 时处理所有集。默认试跑：每集每一批一行「「批次名」之后：对上 n，对不上 m」，再写「最早的备份之前：来源不详 k」，最后一行合计；已经回填过的不再计入。工程没在 DuoSub 里打开时加 <code>--write</code> 才写入，写完提示「已写入 N 条回填记录」，写入失败时各集的历史文件恢复原样。只往修改历史里加记录，<code>document.json</code> 不变。</li>
+  <li><code>query 工程 --episode E04 --row 62</code> 查一组。也可按 <code>--group</code> 组 ID、<code>--member</code> 成员 ID、<code>--time 1:31.82</code> 或 <code>--text 文字</code> 查。结果包括编辑文字、来源原文、样式、角色、原文或译文栏、时间及来源、特效栏、覆盖项、「不用原字幕特效」开关和最终导出的字幕行。同时给行号和组 ID 时，两者对不上就报错。每个成员还有文字来源 <code>text_src</code>（如 <code>{"by": "tool", "v": "h_…"}</code>：<code>by</code> 是 <code>manual</code>、<code>tool</code>、<code>restore</code> 或 <code>unknown</code>，<code>v</code> 是修改历史里的记录号；没有来源标记为 <code>null</code>）、写入方 <code>writer</code>（<code>state</code> 是当前的写入方状态，<code>label</code> 是显示文字）和版本数 <code>versions</code>。版本数按原文面板的版本列表数，包含其中的原字幕及开始留痕前的版本。这一集没有版本历史时为 <code>null</code>。加 <code>--human</code> 时显示「文字来源 tool · 写入方 工具：校对脚本 · 共 2 版」这样的文字。</li>
+  <li><code>history 工程 --episode E04 --row 62</code> 只读列出一组各行的文字版本，编号和<a href="#text-history-versions">原文面板</a>一致。写入方显示应用归属清单后的结果，回填版本在写入方后加「（回填）」，并显示备份区间。<code>--member</code> 只列一个成员。<code>--json</code> 原样保留 <code>records</code>，每个成员增加 <code>versions</code> 版本列表，含编号、文字、写入方、备份区间和版本说明等。这一集没有修改历史时，人读输出提示「这一集还没有修改历史」。</li>
+  <li><code>history import-suggestions 工程 建议文件 [--write] [--json]</code> 导入<a href="#text-history-suggestions">未采纳的建议</a>。默认试跑，报告对上的版本、已导入过的条目和对不上的原因。工程关闭后加 <code>--write</code> 追加到各集的修改历史，<code>document.json</code> 不变。<code>--json</code> 输出逐条结果和合计。文件格式见<a href="#cli-suggestions">建议文件格式</a>。</li>
+  <li><code>history backfill 工程 [--episode E] [--changesets 文件夹 ...] [--attribution FILE]... [--write] [--json]</code> 按备份和变更单<a href="#text-history-backfill">回填</a>开始留痕之前的修改历史，省略 <code>--episode</code> 时处理所有集。可重复指定 <code>--attribution FILE</code> 加载多份<a href="#attribution-format">归属清单</a>。默认试跑，报告每批对上、对不上和新建的行，列出最早的备份之前来源不详的条数和合计。给了清单时还报告归属和警告。已经回填过的记录不再计入回填数量。工程没在 DuoSub 里打开时加 <code>--write</code> 才写入，写完提示「已写入 N 条回填记录」，有新增归属时另列「已写入 N 条归属记录」。写入失败时各集的历史文件恢复原样。只往修改历史里加记录，<code>document.json</code> 不变。</li>
   <li><code>status 工程 --manifest 成品清单.json</code> 列出比成品更新的集和导出后被改过的成品。新清单按实际影响导出的输入判断 <code>newer</code>，同时仍报告工程文件的变化。旧清单仍按文件哈希判断。最后一行先写「N 集需要重新导出」，就是 <code>newer</code> 为真的集数。</li>
   <li><code>export 工程 --season --out 成品目录</code> 从已保存的工程导出整季 ASS 和<code>成品清单.json</code>。输出目录要在工程外，DuoSub 开着时也能运行。按视频名加语言后缀命名，无视频时用集号。中文工程默认导出简繁两份。在 <code>subkit-project.json</code> 的 <code>settings.release</code> 中将 <code>zh_both</code> 设为 <code>false</code> 时，只按当前显示规则导出一份。文件名后缀可用 <code>season_suffix</code> 或 <code>season_simplified_suffix</code>、<code>season_traditional_suffix</code> 指定。可重复用 <code>--episode E04</code> 选择集数。默认用 <code>SUBKIT_ASSFONTS</code> 配置的工具内嵌字体，加 <code>--no-embed-fonts</code> 可跳过。发布前会重开工程核对 ASS 和检查段落结构。已有同名成品被改过或没有清单记录时，整次拒绝写入（退出码 1），明确要覆盖时才加 <code>--overwrite-modified</code>。导出或复核出错时退出码为 2。</li>
   <li><code>check 工程 --episode E04 --human</code> 报告<a href="#render-check">渲染与时间问题</a>。默认检查简繁两份，可用 <code>--direction traditional</code> 或 <code>--direction simplified</code> 限定方向。可重复指定 <code>--episode</code>，省略时查整季。用 <code>--only missing_glyph,scroll_unfinished</code> 等限定检查项。<code>--cps-zh</code> 和 <code>--min-duration</code> 可调整默认的 9 字/秒和 500 毫秒。退出码 0 表示没有发现问题，1 表示发现问题，2 表示命令出错。</li>
@@ -1308,6 +1330,7 @@ mark { background: var(--mark); color: inherit; }
   <li>锁文件 <code>cache/duosub.lock</code> 有多个硬链接：「无法确认《工程名》有没有在 DuoSub 里打开：锁文件 …\cache\duosub.lock 有多个硬链接，可能被其他程序占用，几秒后重试」。为免截断链接到的别的文件，DuoSub 不用这样的锁文件，也不自动重试；一直出现时可用 <code>fsutil hardlink list 锁文件路径</code> 看另一个链接在哪里。锁文件不是普通文件、或路径经过链接时同样拒绝，并写明原因。</li>
 </ul>
 <p><b>自己写的脚本</b>：写入工程前调用 <code>require_project_closed(工程文件夹)</code>（<code>from subkit.core.instance import require_project_closed</code>）。它和 <code>--write</code> 检查同样的情况，不通过时抛出带上面提示的错误；通过后一直占着这个工程到脚本结束，这期间 DuoSub 打不开它。想早点放开，写成 <code>with require_project_closed(工程文件夹):</code>。占着工程的脚本再启动命令行写同一个工程，不会被自己挡住。只想知道 DuoSub 开没开，仍可用 <code>duosub_running()</code>。</p>
+<p><b>给脚本用的写入接口</b>：Python 脚本改字幕时，用 <code>subkit.scripting.script_session</code> 打开工程，再通过 <code>s.open(集号).editor</code> 编辑，这样<a href="#text-changes">修改历史</a>会把改字记为工具写入，带上工具名、作者和批次。可在 <code>s.writing(reason=理由, reasons={成员 ID: 单独理由})</code> 里为这一步注明理由，新建的成员也会用默认理由。<code>write=False</code> 只在内存里试跑。<code>write=True</code> 在会话期间锁住工程，调用 <code>s.save()</code> 才会核对文件、按批次名备份并写入，任一集写入失败会撤回这次写入。</p>
 <p>默认每条结果一行 JSON。有摘要的命令在最后加一行以 <code># </code> 开头的摘要。支持 <code>--human</code> 的命令可用它显示人读结果。时间来源有手调（<code>manual</code>）、采用建议（<code>adopted</code>）、自动调轴（<code>autotime</code>）和工具调整（<code>tool</code>）。</p>
 
 <p>导出只替换所选方向里登记过的样式字体和行内字体。只导出一份时跟随工程的「中文显示为」设置，关闭简繁转换时按工程译文语言确定方向。换后的字体缺字时，按顺序用候选字体补该字。<a href="#render-check">检查渲染</a>会警告哪些字用了候选字体，并显示字体名。候选都没有时保留原字并报告错误。</p>
@@ -1334,6 +1357,19 @@ mark { background: var(--mark); color: inherit; }
 <p>用视频每帧的实际时间换算 ASS 百分秒。开始不晚于第一帧且晚于上一帧。结束覆盖最后一帧，取晚于最后一帧且不晚于下一帧的时间。同一条片中文字在同一端只建议改最接近的一组。硬字幕横跨多行时，文字内的切分点只提示。现有时间已在同一帧显示或消失的，不给建议。</p>
 <p>结果先列时间建议，再列提示，每条一行 JSON。附近没找到片中文字的时间端不单列，只在末行汇总个数。<code>high</code> 表示清晰的出现或消失，<code>medium</code> 包括换句、同帧镜头切换或相差超过半秒，<code>low</code> 包括淡变、过亮背景或变化接近检测阈值。加 <code>--images DIR</code> 可为低可信度的时间端保存放大的前后对照图，路径见 <code>images</code>。<code>hardsub_overlap</code> 只检查已分析的视频窗口，按默认导出方向的排版框，列出与片中文字横条同时占用相同高度的可见字幕。滚动特效不参与这项检查。<code>start</code>、<code>end</code> 是毫秒，<code>band</code>、<code>box</code> 用 ASS 画布像素。</p>
 <p>DuoSub 开着时也可运行。建议不会修改工程。用工程外的 <code>--out FILE</code> 保存变更单，已有文件会报错，没有建议时不创建文件。可用<a href="#changeset">文件 → 导入变更单（逐条批准）…</a>复核，或用 <code>apply</code> 试跑。退出码 0 表示没有时间建议（可能有提示），1 表示有建议，2 表示出错。</p>
+
+<h3 id="cli-suggestions">建议文件格式</h3>
+<p>建议文件用 UTF-8 JSON。预期文字必须和一个已有版本的文字完全相同。对上多版时选版本号最大的一版，填写 <code>expect.version_at</code> 可限定最晚时间。重复导入的建议只保留一份，已有裁定与文件不同时会报告冲突。</p>
+<table>
+  <thead><tr><th>位置</th><th>字段</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td>顶层</td><td><code>format</code>、<code>version</code>、<code>suggestions</code></td><td>分别填 <code>duosub-suggestions</code>、<code>1</code> 和建议列表。</td></tr>
+    <tr><td>顶层或每条建议</td><td><code>batch</code>、<code>author</code>、<code>decided_by</code></td><td>批次必填，提出者和裁定者可省略。顶层提供默认值，各条可覆盖。</td></tr>
+    <tr><td>每条建议</td><td><code>episode</code>、<code>member</code>、<code>expect</code>、<code>text</code></td><td>填集号、成员 ID、预期版本（<code>expect.text</code>，可附 ISO 8601 时间 <code>expect.version_at</code>）和建议文字。</td></tr>
+    <tr><td>每条建议</td><td><code>verdict</code></td><td>必填。<code>rejected</code> 为未采纳，<code>rewritten</code> 为改写后采纳，<code>pending</code> 为待定。</td></tr>
+    <tr><td>每条建议</td><td><code>reason</code>、<code>verdict_reason</code>、<code>adopted_text</code>、<code>item</code></td><td>可省略。分别填建议理由、裁定理由、改写后实际采纳的文字和原条目编号（文字）。</td></tr>
+  </tbody>
+</table>
 
 <h3 id="changeset-format">变更单格式</h3>
 <p>变更单用 UTF-8 JSON。组 ID <code>group</code> 是定位依据，行号 <code>row</code> 只用于核对（从 1 开始）。<code>set</code> 中的每个修改字段都要在 <code>expect</code> 中用同名字段写出预期现状，<code>time_target</code> 是时间写入的范围选项。命令行写入前会核对整单，存在未知字段、重复字段、类型错误或实际内容与 <code>expect</code> 不符时会拒绝写入。</p>
@@ -1547,7 +1583,7 @@ mark { background: var(--mark); color: inherit; }
   <tr data-action="tools.shortcuts"><td>快捷键…</td><td>—</td><td>按场景查找并自定义当前快捷键，设置保存在本机。</td></tr>
   <tr data-action="tools.private"><td>高级 → 私有功能</td><td>—</td><td>与字体库位置、排版缓存相关说明见<a href="#fonts">字体检查</a>。</td></tr>
   <tr data-action="tools.clear_cache"><td>高级 → 清除排版缓存</td><td>—</td><td>菜单和字体检查结果窗口 F1 查看字体说明。</td></tr>
-  <tr data-action="help.manual"><td>使用说明</td><td><kbd>F1</kbd></td><td>打开当前操作对应的说明；对话框「帮助」按钮相同。不能改键。</td></tr>
+  <tr data-action="help.manual"><td>使用说明</td><td><kbd>F1</kbd></td><td>打开当前操作对应的说明，例如<a href="#text-history-suggestions">驳回时记录建议</a>的菜单项。对话框「帮助」按钮相同。不能改键。</td></tr>
 </table>
 <h3>观剧模式</h3>
 <p class="ctx">F10／F11 时，未单列的命令沿用编辑界面默认键；←／→ 与 Ctrl+←／Ctrl+→ 交换用途。Z／X 在输入、有弹窗、自由变换或带修饰键时不响应。</p>
@@ -1639,6 +1675,7 @@ mark { background: var(--mark); color: inherit; }
 <p class="ctx">详细记录见项目里的 <code>CHANGELOG.md</code>。</p>
 <table>
   <tr><th>版本</th><th>新功能</th></tr>
+    <tr><td>0.34.9</td><td>记下<a href="#text-history-suggestions">没采纳的建议</a>：命令行 <code>history import-suggestions</code> 从建议文件导入，原文面板把建议列在它针对的那一版下面，可「改用这一版」（算一次手改，可撤销）；新筛选「只看有未采纳建议的行」；导入变更单时驳回的改字条目自动记成未采纳的建议（可在「工具 → 修改历史」里关掉）。<a href="#text-history-backfill">回填</a>可用归属清单认出脚本写入的批次（「工具：工具名 · 按批次归属」），并补上两个备份之间新建的行。版本列表注明只改了包含哪几句原文的步骤，回填的版本写备份区间。命令行 <code>history</code> 的编号与原文面板一致，<code>query</code> 显示写入方。新的脚本写入接口 <code>script_session</code>。</td></tr>
     <tr><td>0.34.8</td><td>新增<a href="#text-changes">修改历史</a>：记下每次改字是谁写的（手改、工具、还原、来源不详），存在每集的 <code>history.jsonl</code>，导出不变。列表竖线按写入方上色（手改琥珀色，被工具盖掉的手改是琥珀色虚线，工具蓝灰色，来源不详灰色空心），列表可「只标手改」；新筛选「只看手改的行」「只看手改被覆盖的行」「只看某一批改的…」；<a href="#text-history-baseline">对比基准</a>可改成某一批之前。原文面板列出各个版本，可退回到其中一版，手改被盖掉时可「退回到手改版」或「保留工具版本」。观剧模式的小标写「改」「手改」「被覆盖」，方框和圆点按写入方区分；小标改为画在画面上每一行改过的字幕旁，播放时也画（菜单项「选中时小标」改名「小标」）。工具要盖掉手改时照常写入但提醒（变更单显示「待确认 · 手改」）。变更单可写作者和批次。新增<a href="#text-history-backfill">从备份和变更单回填</a>和命令行 <code>history</code>、<code>history backfill</code>。</td></tr>
     <tr><td>0.34.7</td><td>新增<a href="#text-changes">改动记号</a>：标出文字和原字幕不一样的对白和画面字（歌曲不标）。列表里改过的那一轨文字格左边一条细竖线（新增的行是虚线），筛选「只看改过的行」，悬停提示带原字幕；组编辑区输入框下方显示「原字幕：…」，单击打开原文面板，面板最上面逐行对照现在和原字幕；观剧模式可选「选中时小标」（默认）「角上小圆点」「绿色方框」或「不显示」，可改颜色；「←／→ 只走改过的行」让 F10／F11 的方向键只停在改过的组。只看文字，显示规则不算；不写工程文件，导出不变。</td></tr>
     <tr><td>0.34.6</td><td><a href="#render-check">检查渲染</a>的「互压」按播放器实际画出的位置比较：模拟播放器把同层相撞的字幕挤开，报出被挤到别的层、压到本行译文或和自己的振假名分开的行，以及压在别组振假名上的歌词；不再因为不同层、歌曲或没有明确位置而跳过。卡拉 OK 特效新增「同一位置的前后句」（见<a href="#karaoke-fx">卡拉 OK 特效</a>）：默认前一句在后一句开始时消失，后一句只在空当里提前出现，换句时不再两句叠 0.3 秒；选「允许叠（旧版效果）」和 0.34.5 相同。锁文件有多个硬链接时，提示写明原因「锁文件……有多个硬链接，可能被其他程序占用，几秒后重试」，不再只显示「Invalid argument」（见<a href="#cli-lock">命令行</a>）。</td></tr>

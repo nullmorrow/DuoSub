@@ -777,9 +777,11 @@ class Episode:
         self.data["sources"] = [s.entry_json() for s in self.sources.values()]
         write_json_atomic(self.dir / EPISODE_FILE, self.data)
 
-    def backup(self, label: str) -> Path:
+    def backup(self, label: str, *, before_copy: Callable[[Path], None] | None = None) -> Path:
         dst = self._backup_path(label)
         if (self.dir / DOCUMENT_FILE).exists():
+            if before_copy is not None:
+                before_copy(dst)
             shutil.copy2(self.dir / DOCUMENT_FILE, dst)
         return dst
 

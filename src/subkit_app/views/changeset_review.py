@@ -15,6 +15,8 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDialog, QDialog
 from subkit.ass.timefmt import cs_to_ass
 from subkit.core.changeset import (PASSING_STATUSES, ChangesetError, apply_changes, changeset_backup_label,
                                    check_change, episode_styles, unavailable_change, validate_dependency_episodes)
+from subkit.core.suggestions import locate_version, suggestion_record
+from subkit.core.text_origin import current_text
 from subkit.core.workspace import now, select_episode_entries
 from subkit.model.serialize import read_json, write_json_atomic
 
@@ -119,12 +121,14 @@ class ChangesetReviewDialog(QDialog):
     help_anchor = "changeset"
     jumpRequested = Signal(str)
     manualOverwritten = Signal(int)
+    suggestionRecorded = Signal(str)
 
-    def __init__(self, session, changeset, parent=None, *, changeset_sha=None):
+    def __init__(self, session, changeset, parent=None, *, changeset_sha=None, record_rejected=None):
         super().__init__(parent)
         self.session = session
         self.changeset = changeset
         self.changeset_sha = changeset_sha
+        self.record_rejected = record_rejected
         self.label = changeset.label
         episode = session.episode
         self.changes = _episode_changes(changeset, episode)
@@ -326,7 +330,40 @@ class ChangesetReviewDialog(QDialog):
             self._record(number, "rejected")
         except (OSError, ValueError) as exc:
             self._show_error(exc)
+        else:
+            try:
+                self._record_rejected_suggestion(self.changes[number])
+            except (OSError, ValueError) as exc:
+                self._show_error(f"已驳回。记录建议失败：{exc}")
         self.refresh()
+
+    def _record_rejected_suggestion(self, change):
+        if "text" not in change.values or (self.record_rejected is not None and not self.record_rejected()):
+            return
+        session = self.session
+        member = session.doc.members.get(change.member)
+        if member is None:
+            return
+        history = session.episode.text_history
+        with session.lock:
+            entries = history.version_list(member, session.doc, session.episode.sources, include_prehistory=True)
+            target = locate_version(entries, change.expect.get("text", current_text(member)))
+            if target is None or target.text == change.values["text"]:
+                return
+            # Rejecting the same entry again (a reopened change set) records it once.
+            if any(record.get("item") == change.id and record["text"] == change.values["text"]
+                   for records in history.suggestions_for(member, entries).values() for record in records):
+                return
+            entry = dict(text=change.values["text"], author=self.changeset.author or "变更单",
+                         batch=self.changeset.batch or self.label, reason=change.reason,
+                         verdict="rejected", decided_by="你", item=change.id)
+            record = suggestion_record(session.episode.id, member, target, entry, now(), source="changeset_review")
+            written = history.add_suggestions([record], session.doc)
+        self.suggestionRecorded.emit(member.group)
+        if not written:
+            session.autosave()
+            self.message.setText("已驳回。未采纳的建议随下次保存写入修改历史。")
+            self.message.show()
 
     def _show_error(self, error):
         self.message.setText(str(error))

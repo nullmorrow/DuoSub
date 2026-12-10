@@ -324,9 +324,12 @@ class WindowHubTests(unittest.TestCase):
                 step_changed = w.action_hub.action("watch.step_changed")
                 step_changed.trigger()
                 self.assertEqual(w.settings.value("watch/step_changed", type=bool), step_changed.isChecked())
+                record_rejected = w.action_hub.action("tools.record_rejected")
+                record_rejected.trigger()
+                self.assertEqual(w.settings.value("history/record_rejected", type=bool), record_rejected.isChecked())
                 covered = set(direct) | set(routed) | set(toggled) | {
                     "help.shortcuts", "help.changes", "play.follow_list", "file.ask_save", "watch.step_changed",
-                    "view.source_panel", "view.people_panel"}
+                    "tools.record_rejected", "view.source_panel", "view.people_panel"}
                 self.assertEqual(covered, MENU_IDS - NEW_MENU_IDS)
             finally:
                 w.deleteLater()
