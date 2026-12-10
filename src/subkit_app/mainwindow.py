@@ -376,6 +376,7 @@ class MainWindow(QMainWindow):
         # view.karaoke owns layout changes for both the menu and K bar.
         self.wave_panel.btn_pin.toggled.connect(self._on_pin)
         self.editor.textCommitted.connect(self._on_text)
+        self.editor.originRequested.connect(self._show_editor_origin)
         self.editor.missingTextCommitted.connect(self._add_language_text)
         self.watch.addLanguageRequested.connect(self._add_language_dialog)
         self.editor.readingRequested.connect(self._on_reading)
@@ -630,6 +631,17 @@ class MainWindow(QMainWindow):
         self.act_docks_right = self._act(m, "view.dock_reset", self._dock_panels_right)
         self.act_docks_right.setProperty("help_anchor", "review")
         m.addSeparator()
+        marks_menu = self._menu(m, "改动记号", "text-changes")
+        list_marks_menu = self._menu(marks_menu, "列表", "text-changes")
+        list_marks_group = QActionGroup(list_marks_menu)
+        list_marks_mode = "off" if self.settings.value("marks/list", "all") == "off" else "all"
+        for value, label in (("all", "全部改过的行"), ("off", "不显示")):
+            action = QAction(label, list_marks_menu, checkable=True)
+            action.setProperty("help_anchor", "text-changes")
+            list_marks_group.addAction(action)
+            list_marks_menu.addAction(action)
+            action.setChecked(value == list_marks_mode)
+            action.triggered.connect(lambda _=False, mode=value: self._set_list_marks(mode))
         m = self._menu(m, "观剧模式选项", "watch")
         self.act_watch_speaker = self._action("watch.speakers")
         self.act_watch_speaker.setCheckable(True)
@@ -662,7 +674,25 @@ class MainWindow(QMainWindow):
         self.act_watch_pause_border_color = self._action("watch.pause_border_color")
         self.act_watch_pause_border_color.triggered.connect(self._choose_pause_border_color)
         m.addAction(self.act_watch_pause_border_color)
-        from .watch import FRAME_DEFAULT, PAUSE_BORDER_DEFAULT, ass_rgb
+        from .watch import CHANGE_MARK_COLOR_DEFAULT, CHANGE_MARK_STYLES, FRAME_DEFAULT, PAUSE_BORDER_DEFAULT, ass_rgb
+
+        watch_marks_menu = self._menu(m, "改动记号", "text-changes")
+        watch_marks_group = QActionGroup(watch_marks_menu)
+        saved_style = self.settings.value("watch/change_marks", "selected")
+        if saved_style in dict(CHANGE_MARK_STYLES):
+            self.watch.change_marks = saved_style
+        for style, label in CHANGE_MARK_STYLES:
+            action = QAction(label, watch_marks_menu, checkable=True)
+            action.setProperty("help_anchor", "text-changes")
+            watch_marks_group.addAction(action)
+            watch_marks_menu.addAction(action)
+            action.setChecked(style == self.watch.change_marks)
+            action.triggered.connect(lambda _=False, value=style: self._set_watch_change_marks(value))
+        self._act(m, "watch.change_mark_color", self._choose_change_mark_color)
+        self.act_watch_step_changed = self._act(m, "watch.step_changed")
+        self.act_watch_step_changed.setCheckable(True)
+        self.act_watch_step_changed.setChecked(self.settings.value("watch/step_changed", False, type=bool))
+        self.act_watch_step_changed.toggled.connect(lambda on: self.settings.setValue("watch/step_changed", on))
 
         self.watch.frames_visible = self.act_watch_frames.isChecked()
         saved_colour = str(self.settings.value("watch/frame_color", FRAME_DEFAULT))
@@ -670,6 +700,9 @@ class MainWindow(QMainWindow):
         self.watch.pause_border = self.act_watch_pause_border.isChecked()
         saved_colour = str(self.settings.value("watch/pause_border_color", PAUSE_BORDER_DEFAULT))
         self.watch.pause_border_color = ass_rgb(saved_colour if QColor(saved_colour).isValid() else PAUSE_BORDER_DEFAULT)
+        saved_colour = QColor(str(self.settings.value("watch/change_mark_color", CHANGE_MARK_COLOR_DEFAULT)))
+        if saved_colour.isValid():
+            self.watch.change_mark_color = ass_rgb(saved_colour.name())
         m = self._menu(mb, "显示规则(&D)", "display-rules")
         self.display_menu = m
         self.act_hide_period = self._action("display.hide_period")
@@ -1526,6 +1559,12 @@ class MainWindow(QMainWindow):
         finally:
             self.table.blockSignals(blocked)
 
+    def _set_list_marks(self, mode: str) -> None:
+        self.settings.setValue("marks/list", mode)
+        if self.proxy is not None:
+            self.model.show_origin_marks = mode == "all"
+            self.table.viewport().update()
+
     def toggle_karaoke_mode(self) -> None:
         self.set_edit_layout(self._karaoke_previous_layout if self.edit_layout == "karaoke" else "karaoke")
 
@@ -2053,7 +2092,9 @@ class MainWindow(QMainWindow):
         s.saved.connect(self._on_session_saved)
         s.saveStateChanged.connect(self._on_save_state_changed)
         self._update_save_state()
-        self.model = GroupTableModel(ep.document, languages=self.project.languages, character_book=s.editor.character_book)
+        self.model = GroupTableModel(ep.document, languages=self.project.languages,
+                                     character_book=s.editor.character_book, origins=s.origins)
+        self.model.show_origin_marks = self.settings.value("marks/list", "all") != "off"
         self._recent_speakers = []
         self.proxy = GroupFilter()
         self.proxy.setSourceModel(self.model)
@@ -2062,7 +2103,8 @@ class MainWindow(QMainWindow):
         self.table.setup_columns()
         self.wave_panel.set_hint_context(self.project)
         self.wave.set_document(ep.document)
-        self.source.set_data(ep.document, ep.sources)
+        self.editor.origins = s.origins
+        self.source.set_data(ep.document, ep.sources, origins=s.origins, languages=self.project.languages)
         s.request_preview()
         first_kind = "song" if self.edit_layout == "karaoke" else "dialogue"
         first = next((g for g in ep.document.groups if g.kind == first_kind), None)
@@ -2355,6 +2397,7 @@ class MainWindow(QMainWindow):
         self.current_gid = self.wave.current_gid = None
         self.table.setModel(None)
         self.model = self.proxy = None
+        self.editor.origins = None
         self.editor.set_group(None, None, None, None)
         self.source.set_data(None, {})
         self.source.show_group(None)
@@ -3370,6 +3413,13 @@ class MainWindow(QMainWindow):
             return
         self._show_group(g, seek=pending[2])
 
+    def _show_editor_origin(self) -> None:
+        if self.session is not None and self.current_gid:
+            self._source_pending = False
+            self.source.show_group(self.session.doc.group(self.current_gid))
+            self.dock_source.show()
+            self.dock_source.raise_()
+
     def _refresh_group_panels(self, g: Group) -> None:
         doc = self.session.doc
         if not self.watch_mode or self.editor.isVisible():
@@ -3465,6 +3515,34 @@ class MainWindow(QMainWindow):
 
         self.settings.setValue("watch/pause_border_color", hex_rgb)
         self.watch.pause_border_color = ass_rgb(hex_rgb)
+        self.watch.redraw()
+
+    def _set_watch_change_marks(self, style: str) -> None:
+        self.settings.setValue("watch/change_marks", style)
+        self.watch.change_marks = style
+        self.watch.redraw()
+
+    def _choose_change_mark_color(self) -> None:
+        from PySide6.QtWidgets import QColorDialog
+
+        from .watch import CHANGE_MARK_COLOR_DEFAULT, DRAG_COLOR, ass_rgb
+
+        current = QColor(str(self.settings.value("watch/change_mark_color", CHANGE_MARK_COLOR_DEFAULT)))
+        if not current.isValid():
+            current = QColor(CHANGE_MARK_COLOR_DEFAULT)
+        chosen = QColorDialog.getColor(current, self, "改动框颜色")
+        if not chosen.isValid():
+            return
+        color = ass_rgb(chosen.name())
+        if color in (self.watch.frame_color, DRAG_COLOR, self.watch.pause_border_color):
+            message = "这个颜色和字幕外框、拖动预览或画面边框的颜色相同，请换一个。"
+            if self.watch_mode:
+                self.player.message(message)
+            else:
+                self.statusBar().showMessage(message, 5000)
+            return
+        self.settings.setValue("watch/change_mark_color", chosen.name().upper())
+        self.watch.change_mark_color = color
         self.watch.redraw()
 
     def _speaker_display_changed(self, on):
@@ -3744,18 +3822,29 @@ class MainWindow(QMainWindow):
         # Only groups with text to show (as 逐段播放 and the tablet): a hidden, blank or drawing-only group has nothing
         # to show, and an emptied group has no time at all — ← onto one (巌窟王 E05) jumped back to 0:00.  Judged
         # by the document, so a group added a moment ago counts before the preview has caught up.
-        groups = shown_groups([g for g in doc.groups if g.kind in ("dialogue", "song")], doc.members)
-        if not groups:
+        changed_only = self.watch_mode and self.act_watch_step_changed.isChecked()
+        kinds = ("dialogue", "sign") if changed_only else ("dialogue", "song")
+        groups = shown_groups((g for g in doc.groups if g.kind in kinds), doc.members)
+        if changed_only:
+            groups = [g for g in groups if self.session.origins.group_status(g.id) is not None]
+        elif not groups:
             return
         ids = [g.id for g in groups]
         if self.current_gid in ids:
             i = ids.index(self.current_gid) + d
-        else:                                          # nothing selected: relative to the playhead
+        elif changed_only and self.current_gid:
+            row = doc.group_index(self.current_gid)
+            before = sum(doc.group_index(gid) < row for gid in ids)
+            i = before if d > 0 else before - 1
+        else:                                          # relative to the playhead
             t = self.player.time * 1000
             later = [k for k, g in enumerate(groups) if doc.group_time(g)[0] > t]
             i = (later[0] if later else len(ids)) + (0 if d > 0 else -1)
         if not 0 <= i < len(ids):
-            self.player.message("已经是第一组" if d < 0 else "已经是最后一组")
+            if changed_only:
+                self.player.message("前面没有改过的行" if d < 0 else "后面没有改过的行")
+            else:
+                self.player.message("已经是第一组" if d < 0 else "已经是最后一组")
             return
         self.select_group(ids[i], seek=False)
         self.play_group(show_wave=not (self.watch_mode and not self.wave_panel.pinned()))

@@ -6,16 +6,20 @@ from typing import Any, Optional
 
 from PySide6.QtCore import QAbstractTableModel, QItemSelectionModel, QModelIndex, QSortFilterProxyModel, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont
-from PySide6.QtWidgets import QAbstractItemView, QHeaderView, QMenu, QTableView
+from PySide6.QtWidgets import QAbstractItemView, QHeaderView, QMenu, QStyledItemDelegate, QTableView
 
 from subkit.ass.text import plain_text
 from subkit.languages import lane_label
 from subkit.model.document import Document, Group
 from subkit.core.people import needs_speaker
 from subkit.core.merge import dialogue_lanes
+from subkit.core.text_origin import CHANGED, NEW, TextOrigins, normalized
 
 COLS = ["", "#", "开始", "结束", "翻译", "原声", "标签", "说话人"]
 C_STATE, C_NUM, C_START, C_END, C_CN, C_JP, C_TAGS, C_SPEAKER = range(8)
+ORIGIN_ROLE = Qt.ItemDataRole.UserRole + 1
+ORIGIN_MARK_COLOR = "#7A9CC6"
+CHANGED_ONLY = "只看改过的行"
 
 
 def fmt_time(ms: int) -> str:
@@ -78,11 +82,14 @@ def group_badges(doc: Document, g: Group, counts: Optional[dict[str, int]] = Non
 
 
 class GroupTableModel(QAbstractTableModel):
-    def __init__(self, doc: Document, parent=None, *, languages=None, character_book=None) -> None:
+    def __init__(self, doc: Document, parent=None, *, languages=None, character_book=None,
+                 origins: Optional[TextOrigins] = None) -> None:
         super().__init__(parent)
         self.doc = doc
         self.languages = dict(languages or {})
         self.character_book = character_book
+        self.origins = origins
+        self.show_origin_marks = True
         self._cache: dict[str, tuple] = {}
 
     def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:  # noqa: N802
@@ -123,8 +130,14 @@ class GroupTableModel(QAbstractTableModel):
         if not index.isValid():
             return None
         g = self.doc.groups[index.row()]
-        s, e, cn, jp, badges = self._row(g)
         c = index.column()
+        if role == ORIGIN_ROLE:
+            if self.origins is None or not self.show_origin_marks or c not in (C_CN, C_JP):
+                return None
+            lane = "translation" if c == C_CN else "original"
+            statuses = {self.origins.status(m.id) for m in self.doc.members_of(g, lane=lane)}
+            return CHANGED if CHANGED in statuses else NEW if NEW in statuses else None
+        s, e, cn, jp, badges = self._row(g)
         if role == Qt.ItemDataRole.DisplayRole:
             if c == C_STATE:
                 return "✓" if g.state == "confirmed" else ""
@@ -173,10 +186,35 @@ class GroupTableModel(QAbstractTableModel):
         elif role == Qt.ItemDataRole.ToolTipRole:
             if c in (C_CN, C_JP, C_TAGS):
                 extra = "\n（分界落在一句原声字幕的中间）" if "cut_inside_cue" in (g.origin or {}).get("doubts", []) else ""
-                return f"{lane_label('translation', self.languages)}：{cn}\n{lane_label('original', self.languages)}：{jp}\n" + ("标签：" + "、".join(b for b, _ in badges) if badges else "") + extra + ("\n备注：" + g.extra["mark_note"] if "marked" in g.flags and g.extra.get("mark_note") else "")
+                tooltip = (
+                    f"{lane_label('translation', self.languages)}：{cn}\n"
+                    f"{lane_label('original', self.languages)}：{jp}\n"
+                    + ("标签：" + "、".join(b for b, _ in badges) if badges else "")
+                    + extra
+                    + ("\n备注：" + g.extra["mark_note"] if "marked" in g.flags and g.extra.get("mark_note") else "")
+                )
+                lines = self._origin_tooltip_lines(g)
+                if lines:
+                    tooltip += ("" if tooltip.endswith("\n") else "\n") + "\n".join(lines)
+                return tooltip
         elif role == Qt.ItemDataRole.UserRole:
             return g.id
         return None
+
+    def _origin_tooltip_lines(self, group: Group) -> list[str]:
+        if self.origins is None:
+            return []
+        lines = []
+        for member in self.doc.members_of(group):
+            origin = self.origins.get(member.id)
+            if origin is None or origin.status not in (CHANGED, NEW):
+                continue
+            label = lane_label(member.lane, self.languages)
+            if origin.status == CHANGED:
+                lines.append(f"原字幕的{label}：{normalized(origin.original)}")
+            else:
+                lines.append(f"{label}：新增的行（原字幕里没有）")
+        return lines
 
     def refresh_groups(self, gids: set[str]) -> None:
         # Unchanged rows survive metadata revisions; changed rows are rebuilt below.
@@ -196,7 +234,7 @@ class GroupTableModel(QAbstractTableModel):
 
 
 class GroupFilter(QSortFilterProxyModel):
-    MODES = ("全部", "只看对白", "只看歌曲", "只有一种语言的对白", "需要处理", "只看已标记", "只看已隐藏")
+    MODES = ("全部", "只看对白", "只看歌曲", "只有一种语言的对白", "需要处理", "只看已标记", "只看已隐藏", CHANGED_ONLY)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -213,6 +251,8 @@ class GroupFilter(QSortFilterProxyModel):
         g = m.group_at(row)
         if g is None:
             return False
+        if self.mode == CHANGED_ONLY:
+            return m.origins is not None and m.origins.group_status(g.id) is not None
         if self.mode == "只看已标记":
             return "marked" in g.flags
         if self.mode == "只看已隐藏":
@@ -250,6 +290,25 @@ def sign_conversion_reason(kinds: set[str]) -> str:
     return "" if "dialogue" in kinds else (
         "先选中字幕组" if not kinds else "已经是屏幕字" if kinds == {"sign"} else
         "歌曲先转为对白" if "song" in kinds else "说明不能转")
+
+
+class _OriginMarkDelegate(QStyledItemDelegate):
+    def paint(self, painter, option, index) -> None:
+        super().paint(painter, option, index)
+        status = index.data(ORIGIN_ROLE)
+        if status is None:
+            return
+        rect = option.rect
+        top, stop = rect.top() + 2, rect.top() + rect.height() - 2
+        if stop <= top:
+            return
+        color = QColor(ORIGIN_MARK_COLOR)
+        width = min(3, rect.width())
+        if status == CHANGED:
+            painter.fillRect(rect.left(), top, width, stop - top, color)
+        else:
+            for y in range(top, stop, 6):
+                painter.fillRect(rect.left(), y, width, min(3, stop - y), color)
 
 
 class GroupTable(QTableView):
@@ -294,6 +353,9 @@ class GroupTable(QTableView):
         self.verticalHeader().setDefaultSectionSize(26)
         self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        origin_delegate = _OriginMarkDelegate(self)
+        self.setItemDelegateForColumn(C_CN, origin_delegate)
+        self.setItemDelegateForColumn(C_JP, origin_delegate)
 
     def setup_columns(self) -> None:
         h = self.horizontalHeader()

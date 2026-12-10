@@ -17,6 +17,7 @@ from subkit.core.editor_text import editing_text, editor_position, ordinary_offs
 
 import bisect
 from copy import deepcopy
+from html import escape
 from pathlib import Path
 import threading
 import time
@@ -24,10 +25,11 @@ from typing import Any, Optional
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QRunnable, Qt, QTimer, Signal
 from PySide6.QtGui import QFont, QFontMetricsF, QKeyEvent, QTextCursor
-from PySide6.QtWidgets import QApplication, QFrame, QLabel, QLineEdit, QVBoxLayout, QPushButton
+from PySide6.QtWidgets import QApplication, QFrame, QLabel, QLineEdit, QToolTip, QVBoxLayout, QPushButton
 
 from subkit.languages import JAPANESE_ONLY, lane_label
 from subkit.core.layout_index import LayoutIndex, LineGeom, Rect
+from subkit.core.text_origin import CHANGED, NEW, normalized
 from subkit.textutil import is_kanji
 from subkit.proc import CancelledError, KillableRun
 
@@ -38,11 +40,15 @@ from .transform_tool import Drag, TransformMember, TransformTool
 OV_GHOST, OV_SELECT, OV_HOVER, OV_DRAG, OV_TRANSFORM, OV_BAR = 5, 10, 11, 12, 13, 20
 OV_SPEAKER = 14
 OV_PAUSE_BORDER = 4             # under every other overlay (frames, progress bar)
+OV_CHANGE_MARKS = 6             # above the pause border, below selection and hover
 SELECT_COLOR = "&HFFA63E&"      # #3ea6ff (ASS colours are BGR)
 DRAG_COLOR = "&H00D7FF&"        # amber
 HOVER_COLOR = "&HFFFFFF&"
 FRAME_DEFAULT = "#3EA6FF"       # 视图 → 观剧模式选项 → 字幕外框颜色… (SELECT_COLOR as #RRGGBB)
 PAUSE_BORDER_DEFAULT = "#FF3B30"   # 视图 → 观剧模式选项 → 画面边框颜色… (red: stopped; apart from blue frames, gold drag)
+CHANGE_MARK_COLOR_DEFAULT = "#2DA44E"
+CHANGE_MARK_STYLES = (("off", "不显示"), ("selected", "选中时小标"),
+                      ("dot", "角上小圆点"), ("frame", "绿色方框"))
 
 
 def ass_rgb(hex_rgb: str) -> str:
@@ -120,6 +126,16 @@ def _ass_circle(cx: float, cy: float, r: float) -> str:
             f"b {cx - k:.1f} {cy - r:.1f} {cx - r:.1f} {cy - k:.1f} {cx - r:.1f} {cy:.1f} "
             f"b {cx - r:.1f} {cy + k:.1f} {cx - k:.1f} {cy + r:.1f} {cx:.1f} {cy + r:.1f} "
             f"b {cx + k:.1f} {cy + r:.1f} {cx + r:.1f} {cy + k:.1f} {cx + r:.1f} {cy:.1f}")
+
+
+def _ass_rounded_rect(rect: Rect, radius: float) -> str:
+    x0, y0, x1, y1 = rect.x0, rect.y0, rect.x1, rect.y1
+    r, k = radius, radius * (1 - 0.5523)
+    return (f"m {x0 + r:.1f} {y0:.1f} l {x1 - r:.1f} {y0:.1f} "
+            f"b {x1 - k:.1f} {y0:.1f} {x1:.1f} {y0 + k:.1f} {x1:.1f} {y0 + r:.1f} l {x1:.1f} {y1 - r:.1f} "
+            f"b {x1:.1f} {y1 - k:.1f} {x1 - k:.1f} {y1:.1f} {x1 - r:.1f} {y1:.1f} l {x0 + r:.1f} {y1:.1f} "
+            f"b {x0 + k:.1f} {y1:.1f} {x0:.1f} {y1 - k:.1f} {x0:.1f} {y1 - r:.1f} l {x0:.1f} {y0 + r:.1f} "
+            f"b {x0:.1f} {y0 + k:.1f} {x0 + k:.1f} {y0:.1f} {x0 + r:.1f} {y0:.1f}")
 
 
 def _clock(sec: float) -> str:
@@ -410,6 +426,11 @@ class WatchController(QObject):
         self.watch_mode = False                      # F10 / F11 (set by the main window)
         self.pause_border = True                     # 视图 → 观剧模式选项 → 暂停时显示画面边框
         self.pause_border_color = ass_rgb(PAUSE_BORDER_DEFAULT)   # 视图 → 观剧模式选项 → 画面边框颜色…
+        self.change_marks = "selected"
+        self.change_mark_color = ass_rgb(CHANGE_MARK_COLOR_DEFAULT)
+        self._change_overlay = None
+        self._change_badges: list[tuple[Rect, str]] = []
+        self._change_tooltip = ""
         self.transform: Optional[TransformTool] = None
         self._transform_preview: Optional[TransformTool] = None
         self._transform_only_line = False
@@ -437,6 +458,7 @@ class WatchController(QObject):
         player.osdChanged.connect(lambda _d: self.redraw())
         self.bar = SeekBar(player)
         player.mouseLeft.connect(lambda: self.bar.visible and self.bar._hide.start())
+        player.mouseLeft.connect(self._hide_change_tooltip)
         player.timeChanged.connect(lambda _t: self.bar.tick())
 
     # ------------------------------------------------------------ data
@@ -567,6 +589,8 @@ class WatchController(QObject):
             self.request_geometry()
         if self.selected or self.hover or self._speakers_enabled():
             self.redraw()
+        elif self.watch_mode and self.change_marks in ("dot", "frame") and self.transform is None:
+            self._draw_change_marks(self._mapper(), self._current_geoms())
 
     def request_geometry(self, extra: Optional[list[int]] = None) -> None:
         if self.ass is None or self._measuring_stopped:
@@ -713,6 +737,7 @@ class WatchController(QObject):
             self.hover = None
             for oid in (OV_SELECT, OV_HOVER, OV_DRAG):
                 self.player.clear_overlay(oid)
+            self._publish_change_marks("")
             self.player.message(TransformTool.hint)
             self._draw_transform()
             return True
@@ -741,6 +766,8 @@ class WatchController(QObject):
             self.player.setCursor(getattr(self, "_transform_cursor", Qt.CursorShape.ArrowCursor))
         if changes:
             self.transformRequested.emit(changes)
+        if self.watch_mode and self.change_marks != "off":
+            self._draw_change_marks(self._mapper(), self._current_geoms())
 
     def _transform_error(self, exc: Exception) -> None:
         self.finish_transform()
@@ -952,12 +979,15 @@ class WatchController(QObject):
         self._draw_missing_buttons()
         self._draw_speakers()
         if self.transform is not None:
+            self._publish_change_marks("")
             self._draw_transform()
             return
         m = self._mapper()
         if not m.ok or self.ass is None:
+            self._publish_change_marks("")
             return
         cur = self._current_geoms()
+        self._draw_change_marks(m, cur)
         if self.selected and self.player.paused and self.frames_visible:      # frames only on a still picture
             fill = "&HE6&"
             self.player.overlay(OV_SELECT, "\n".join(quad_event([m.to_osd(*p) for p in q], color=self.frame_color, width=2.5, fill_alpha=fill)
@@ -969,6 +999,95 @@ class WatchController(QObject):
                                                     for g in cur if g.group == self.hover for q in g.quads))
         else:
             self.player.clear_overlay(OV_HOVER)
+
+    def _draw_change_marks(self, mapper: VideoMapper, geoms: list[LineGeom]) -> None:
+        style = self.change_marks
+        session = getattr(self.parent(), "session", None)
+        selected_badges = style == "selected"
+        if (not self.watch_mode or not mapper.ok or session is None or style == "off" or
+                (selected_badges and (not self.player.paused or not self.selected))):
+            self._publish_change_marks("")
+            return
+
+        origins = {}
+        lines = []
+        for geom in geoms:
+            if geom.kind != "base" or (selected_badges and geom.group != self.selected):
+                continue
+            origin = session.origins.get(geom.member)
+            if origin is not None and origin.status in (CHANGED, NEW):
+                origins[geom.member] = origin
+                lines.append(geom)
+
+        color = self.change_mark_color
+        if style == "frame":
+            events = (quad_event([mapper.to_osd(*p) for p in quad], color=color)
+                      for geom in lines for quad in geom.quads)
+            self._publish_change_marks("\n".join(events))
+            return
+
+        fill = f"{{\\an7\\pos(0,0)\\bord0\\shad0\\1c{color}\\1a&H00&\\p1}}"
+        font = max(14, round(mapper.h * 0.022))
+        size = font + 2 * max(3, round(font * 0.2))
+        gap = max(3, round(mapper.h * 0.004))
+        radius = max(1, mapper.h * 5 / 1080)
+        events, badges = [], []
+        for mid, box in self._member_boxes(lines).items():
+            x0, y0, x1, y1 = mapper.rect_to_osd(box)
+            if x1 <= 0 or x0 >= mapper.w or y1 <= 0 or y0 >= mapper.h:
+                continue
+            if style == "dot":
+                cx, cy = x0 - gap - radius, max(radius, y0)
+                if cx < radius:                      # at the left edge, stay above the line
+                    cx, cy = max(radius, x0), y0 - gap - radius
+                if radius <= cy <= mapper.h - radius:
+                    events.append(fill + _ass_circle(cx, cy, radius) + r"{\p0}")
+                continue
+
+            x, y = x1 + gap, max(0, min(y0, mapper.h - size))
+            if x + size > mapper.w:
+                x = x0 - gap - size
+            if x < 0:                                # a line spanning both edges: try above it
+                x, y = max(0, mapper.w - size), y0 - gap - size
+            if y < 0 or size > min(mapper.w, mapper.h):
+                continue
+            badge = Rect(x, y, x + size, y + size)
+            new = origins[mid].status == NEW
+            tip = "新增的行（原字幕里没有）" if new else f"原字幕：{normalized(origins[mid].original or '')}"
+            badges.append((badge, tip))
+            events.append(fill + _ass_rounded_rect(badge, size / 5) + r"{\p0}")
+            label = "新" if new else "改"
+            events.append(f"{{\\an5\\pos({badge.cx:.1f},{badge.cy:.1f})\\fnMicrosoft YaHei"
+                          f"\\fs{font}\\bord0\\shad0\\1c&HFFFFFF&\\1a&H00&}}{label}")
+        self._publish_change_marks("\n".join(events), badges)
+
+    def _publish_change_marks(self, text: str, badges: Optional[list[tuple[Rect, str]]] = None) -> None:
+        badges = badges or []
+        if badges != self._change_badges:
+            self._hide_change_tooltip()
+            self._change_badges = badges
+        # mpv needs the new ASS canvas size even when rounding leaves the path unchanged.
+        overlay = (self.player.mpv, self.player.osd.get("w"), self.player.osd.get("h"), text) if text else None
+        if overlay == self._change_overlay:
+            return
+        if overlay is None:
+            self.player.clear_overlay(OV_CHANGE_MARKS)
+        else:
+            self.player.overlay(OV_CHANGE_MARKS, text)
+        self._change_overlay = overlay
+
+    def _change_badge_at(self, p: QPointF) -> str:
+        for rect, tip in reversed(self._change_badges):
+            if rect.contains(p.x(), p.y()):
+                # A badge beside one line can overlap another line. The subtitle keeps its hit.
+                x, y = self._mapper().to_script(p)
+                return "" if LayoutIndex.hit(self._current_geoms(), x, y, pad=0) else tip
+        return ""
+
+    def _hide_change_tooltip(self) -> None:
+        if self._change_tooltip and QToolTip.text() == self._change_tooltip:
+            QToolTip.hideText()
+        self._change_tooltip = ""
 
     @staticmethod
     def _member_boxes(geoms: list[LineGeom]) -> dict[str, Rect]:
@@ -1251,6 +1370,10 @@ class WatchController(QObject):
         return self._hit(p)[0] is not None
 
     def _press(self, p: QPointF, button, mods) -> None:
+        if self._change_badge_at(p):
+            self._single.stop()
+            self._pending = None
+            return
         if self._speakers_enabled() and button == Qt.MouseButton.LeftButton:
             from subkit.core.layout_index import in_quad
             self._draw_speakers()
@@ -1399,6 +1522,15 @@ class WatchController(QObject):
                 return
         if not self.enabled or self.ass is None:
             return
+        tip = self._change_badge_at(p) if not buttons else ""
+        if tip:
+            if "<" in tip:
+                tip = f"<qt>{escape(tip)}</qt>"
+            if tip != self._change_tooltip:
+                QToolTip.showText(self._global(p), tip, self.player)
+                self._change_tooltip = tip
+        else:
+            self._hide_change_tooltip()
         d = self.drag
         if d is not None and buttons & Qt.MouseButton.LeftButton:
             if not d["moved"] and (abs(p.x() - d["p0"].x()) + abs(p.y() - d["p0"].y())) > 5:
@@ -1571,6 +1703,9 @@ class WatchController(QObject):
         if not self.enabled or self.ass is None or button != Qt.MouseButton.LeftButton:
             return
         self._single.stop()
+        if self._change_badge_at(p):
+            self._pending = None
+            return
         if not self._ready():
             self._pending = ("_double", (p, button, mods))
             self._geometry_now()

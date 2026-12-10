@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 from typing import Optional
 
 from PySide6.QtCore import QEvent, QModelIndex, QPoint, QRectF, QSize, Qt, Signal
@@ -12,6 +13,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QCompleter, Q
 from subkit.ass.text import plain_text, tokenize
 from subkit.core.readings import anchor_positions, display_annotations, pieces_of, visible_map
 from subkit.core.editor_text import GLOSS_MARK, editing_text
+from subkit.core.text_origin import CHANGED, NEW, TextOrigin, TextOrigins, normalized
 from subkit.languages import JAPANESE_ONLY, lane_label
 from subkit.model.document import Annotation, Document, Group, Member
 
@@ -392,6 +394,48 @@ class ContextLine(QLabel):
                          self.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, self.contentsRect().width()))
 
 
+class _OriginLine(QLabel):
+    clicked = Signal()
+    help_anchor = "text-changes"
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._full_text = ""
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setStyleSheet("color:#6e7781; font-size:10pt;")
+        self.hide()
+
+    def set_origin(self, origin: Optional[TextOrigin]) -> None:
+        text = ""
+        if origin is not None:
+            if origin.status == CHANGED:
+                text = f"原字幕：{normalized(origin.original)}"
+            elif origin.status == NEW:
+                text = "新增的行（原字幕里没有）"
+        self._full_text = text
+        self.setToolTip(f"<qt>{html.escape(text)}</qt>" if "<" in text else text)
+        self._elide()
+        self.setVisible(bool(text))
+
+    def _elide(self) -> None:
+        self.setText(self.fontMetrics().elidedText(
+            self._full_text, Qt.TextElideMode.ElideRight, self.contentsRect().width()))
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._elide()
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
+            event.accept()
+            self.clicked.emit()
+        else:
+            super().mouseReleaseEvent(event)
+
+
 class EditorSection(QWidget):
     """Remember the user's choice independently of temporary availability."""
 
@@ -463,6 +507,7 @@ class GroupEditor(QWidget):
     newReadingRequested = Signal(str, int, int, QPoint)   # member id, a, b
     pinyinRequested = Signal(str, int, int, QPoint)
     restoreRequested = Signal(str)            # comment id
+    originRequested = Signal()
     action = Signal(str)                      # named action (move/merge/split/…)
     formatRequested = Signal(str, object, object, dict)   # member id, visible a / b (None = whole line), change
     groupFormatRequested = Signal(str, dict)
@@ -474,6 +519,7 @@ class GroupEditor(QWidget):
         super().__init__(parent)
         self.doc: Optional[Document] = None
         self.group: Optional[Group] = None
+        self.origins: Optional[TextOrigins] = None
         self.character_book = None
         self.recent_speakers = []
         self.speaker_combos = {}
@@ -545,6 +591,8 @@ class GroupEditor(QWidget):
         self.original_box = QVBoxLayout()
         self.jp_row = QHBoxLayout()
         self.jp_row.addWidget(self.jp_edit, 1)
+        self.jp_origin = _OriginLine()
+        self.jp_origin.clicked.connect(self.originRequested)
         self.whole_speaker = QCheckBox("整组同一人")
         self.whole_speaker.setChecked(True)
         self.whole_speaker.help_anchor = "people"
@@ -624,6 +672,7 @@ class GroupEditor(QWidget):
         lay.addLayout(self.original_box)
         lay.addWidget(self.ruby)
         lay.addLayout(self.jp_row)
+        lay.addWidget(self.jp_origin)
         lay.addLayout(self.missing_box)
         lay.addLayout(self.hidden_row)
         lay.addWidget(self.action_area)
@@ -782,14 +831,24 @@ class GroupEditor(QWidget):
     def _speaker_row(self, member, edit):
         from subkit.core.people import needs_speaker
         row = QWidget()
-        layout = QHBoxLayout(row)
-        layout.setContentsMargins(0, 0, 0, 0)
+        stack = QVBoxLayout(row)
+        stack.setContentsMargins(0, 0, 0, 0)
+        stack.setSpacing(4)
+        layout = QHBoxLayout()
+        stack.addLayout(layout)
         if not self.karaoke_mode and needs_speaker(self.group, member):
             layout.addWidget(self._speaker_combo(member))
         layout.addWidget(edit, 1)
         if not self.karaoke_mode:
             layout.addWidget(self._traditional_note(member))
+        origin_label = _OriginLine()
+        origin_label.clicked.connect(self.originRequested)
+        self._set_origin_label(origin_label, member)
+        stack.addWidget(origin_label)
         return row
+
+    def _set_origin_label(self, label: _OriginLine, member: Optional[Member]) -> None:
+        label.set_origin(self.origins.get(member.id) if self.origins is not None and member is not None else None)
 
     def _traditional_note(self, member):
         label = QLabel()
@@ -978,6 +1037,7 @@ class GroupEditor(QWidget):
             self.ruby.set_member(None, None)
             self.jp_edit.set_text("")
             self.jp_edit.hide()
+            self.jp_origin.set_origin(None)
             self.prev_lbl.clear()
             self.next_lbl.clear()
             self._update_sections()
@@ -1026,6 +1086,7 @@ class GroupEditor(QWidget):
                 row = self._speaker_row(m, e)
             else:
                 row, e, _key = reusable.pop(match)
+                self._set_origin_label(row.findChild(_OriginLine), m)
                 combo = row.findChild(SpeakerCombo)
                 if combo is not None:
                     combo.setProperty("member_id", m.id)
@@ -1075,6 +1136,7 @@ class GroupEditor(QWidget):
         self.ruby.set_member(doc, self.jp_member if japanese else None)
         self.jp_edit.set_text(editing_text(self.jp_member) if self.jp_member else "")
         self.jp_edit.setVisible(self.jp_member is not None)
+        self._set_origin_label(self.jp_origin, self.jp_member)
         for cid in (() if self.karaoke_mode else g.comments):
             c = doc.comments[cid]
             if c.kind in ("hidden_filler", "user_hidden"):

@@ -19,6 +19,7 @@ from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Signal, Slot
 
 from subkit.core.ops import Editor, Transaction
 from subkit.core.readings import annotate_member
+from subkit.core.text_origin import TextOrigins
 from subkit.core.workspace import Episode, Project
 from subkit.model.document import Group
 from subkit.proc import CancelledError, KillableRun
@@ -107,6 +108,7 @@ class EpisodeSession(QObject):
         self.editor = Editor(episode.document, episode.sources, character_book=project.character_book(),
                              reading_engine_factory=episode.reading_engine,
                              pinyin_words_factory=lambda lang: project.pinyin_words(lang) if project.pinyin_mode != "off" else None)
+        self.origins = TextOrigins(episode.document, episode.sources)
         self.editor.history.listeners.append(self._on_tx)
         self.template = project.template()
         from subkit.core.export import ExportCache
@@ -194,6 +196,9 @@ class EpisodeSession(QObject):
                     for mid, before in tx.pre_members.items())
         if not self.preview_change:
             self._quiet_revisions.add(self.doc.revision)
+        moved = self.origins.apply_step(tx)
+        if touched:
+            touched.update(self.doc.members[mid].group for mid in moved if mid in self.doc.members)
         self.changed.emit(touched)
         if self.preview_change:
             self.request_preview()

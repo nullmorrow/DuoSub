@@ -244,6 +244,7 @@ class WindowHubTests(unittest.TestCase):
             "play.group": "play_group", "group.confirm_next": "confirm_next",
             "watch.frame_color": "_choose_frame_color", "view.dock_reset": "_dock_panels_right",
             "watch.pause_border_color": "_choose_pause_border_color",
+            "watch.change_mark_color": "_choose_change_mark_color",
             "display.punctuation": "_open_punctuation_menu", "display.replacements": "_open_replacements",
             "help.manual": "show_help", "help.about": "show_about", "view.karaoke": "toggle_karaoke_mode",
         }
@@ -314,8 +315,11 @@ class WindowHubTests(unittest.TestCase):
                 ask = w.action_hub.action("file.ask_save")
                 ask.trigger()
                 self.assertEqual(w.settings.value("save/ask_on_close", type=bool), ask.isChecked())
+                step_changed = w.action_hub.action("watch.step_changed")
+                step_changed.trigger()
+                self.assertEqual(w.settings.value("watch/step_changed", type=bool), step_changed.isChecked())
                 covered = set(direct) | set(routed) | set(toggled) | {
-                    "help.shortcuts", "help.changes", "play.follow_list", "file.ask_save",
+                    "help.shortcuts", "help.changes", "play.follow_list", "file.ask_save", "watch.step_changed",
                     "view.source_panel", "view.people_panel"}
                 self.assertEqual(covered, MENU_IDS - NEW_MENU_IDS)
             finally:
