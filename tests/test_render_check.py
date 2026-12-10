@@ -11,12 +11,12 @@ from subprocess import CompletedProcess
 from unittest.mock import patch
 
 from subkit.ass import AssDocument, Event, Style
-from subkit.core import fontcheck
+from subkit.core import fontcheck, render_check
 from subkit.core.readonly import ReadOnlyEpisode
 from subkit.core.merge import runs_of_event
 from subkit.core.render_check import RenderCheckError, RenderCheckSettings, check_episode
 from subkit.core.workspace import Project
-from subkit.model.document import Document, Group, Member, Run
+from subkit.model.document import Annotation, Document, Group, Member, Run
 from subkit.model.serialize import document_to_json
 from subkit.proc import CancelledError
 from tests.test_duosub_cli import _cli, _project_files
@@ -301,6 +301,68 @@ class RenderCheckTests(unittest.TestCase):
         report.owners.append({**owner, "group": "g_3"})
         with patch.object(ReadOnlyEpisode, "build_export", return_value=(ass, report)):
             self.assertEqual(self.geometry("overlap", "stack"), [])
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg with libass")
+    def test_generated_ruby_with_matching_times_compares_against_another_group(self):
+        base = self.add(r"{\an7\pos(300,200)}Wide", lane="original")
+        self.add(r"{\an7\pos(300,100)}Wide")
+        ass, report = self.episode.build_export()
+        ass.events.append(ass.events[1].copy(style="Default.Ruby"))
+        report.owners.append({"kind": "ruby", "member": base.id, "group": base.group})
+        with patch.object(ReadOnlyEpisode, "build_export", return_value=(ass, report)):
+            issue, = self.geometry("overlap")
+        self.assertEqual((issue.row, issue.summary), (2, "与第 1 行的振假名互压"))
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg with libass")
+    def test_overlap_reports_push_into_own_translation_and_left_behind_ruby(self):
+        template = self.project.template()
+        template.styles.extend([
+            Style.new("Song", Fontname="Arial", Alignment=2, MarginV=18),
+            Style.new("JP", Fontname="Arial", Alignment=2, MarginV=2),
+            Style.new("JP.Ruby", Fontname="Arial", Fontsize=24),
+            Style.new("CN", Fontname="Arial", Alignment=2, MarginV=73),
+        ])
+        self.project.template_path().write_text(template.serialize(), encoding="utf-8")
+        # A short initial overlap still pushes the JP line for its full duration.
+        self.add("Wide", 1000, 1460, style="Song", lane="original", kind="song", role="song")
+        jp = self.add("Wide", 1350, 2500, style="JP", lane="original")
+        cn = self.add("Wide", 1350, 2500, style="CN", group=jp.group)
+        cn.layer = 1
+        self.add("Wide", 1500, 2000, style="Song", lane="original", kind="song", role="song")
+        for n in range(2):
+            aid = f"ruby_{n}"
+            self.episode.document.annotations[aid] = Annotation(
+                aid, "ruby", jp.id, [{"ins": jp.runs[0].ins, "a": n * 2, "b": n * 2 + 2}],
+                "Wi" if n == 0 else "de", "Ruby", status="confirmed",
+            )
+        issues = self.geometry("overlap", "stack")
+        self.assertEqual([(i.row, i.member, i.kind, i.severity, i.summary) for i in issues], [
+            (2, jp.id, "overlap", "error", "被第 1 行推开后与本行的译文互压"),
+            (2, jp.id, "overlap", "error", "被第 1 行推开，和自己的振假名分开"),
+            (3, "m_4", "overlap", "error", "与第 2 行的振假名互压"),
+        ])
+        covered, separated, later = issues
+        self.assertEqual(covered.detail["other_member"], cn.id)
+        self.assertEqual(covered.detail["pushed_by_row"], 1)
+        self.assertLess(covered.detail["shift_px"], 0)
+        self.assertEqual(separated.detail, {"pushed_by_row": 1, "shift_px": covered.detail["shift_px"],
+                                            "annotation_kind": "ruby"})
+        self.assertEqual((later.detail["other_member"], later.detail["overlap_ms"]), (jp.id, 500))
+        self.assertEqual(self.geometry("stack"), [])
+        # A push no larger than overlap_px leaves the furigana where it visibly belongs.
+        shift = abs(covered.detail["shift_px"])
+        summaries = [i.summary for i in self.geometry("overlap", settings=RenderCheckSettings(overlap_px=shift))]
+        self.assertNotIn("被第 1 行推开，和自己的振假名分开", summaries)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg with libass")
+    def test_collision_measurement_failure_is_reported_and_pair_checks_share_the_layout(self):
+        self.add("Wide")
+        with patch.object(render_check, "build_collision_events", side_effect=RuntimeError("collision probe failed")) as build:
+            self.assertEqual(self.geometry("out_of_frame"), [])
+            build.assert_not_called()
+            with self.assertRaisesRegex(RenderCheckError, "collision probe failed"):
+                self.geometry("overlap", "stack")
+            build.assert_called_once()
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg with libass")
     def test_wrap_uses_hard_break_widths_margins_and_no_wrap(self):

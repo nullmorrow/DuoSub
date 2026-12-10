@@ -173,6 +173,7 @@ class _MemberOut:
     fx_events: Optional[list[Event]] = None
     fx_owners: list[dict] = field(default_factory=list)
     fx_ruby: bool = False
+    fx_neighbours: str = "clip"                                      # karaoke effect: same-place lines before/after
     ktv_slot: Any = None
     glosses: list[Gloss] = field(default_factory=list)
     gloss_events: list[Event] = field(default_factory=list)
@@ -641,13 +642,9 @@ def _finish_song_events(doc, events, owners, results):
         if owner["kind"] == "base" and event.kind == "Dialogue":
             bases[mid] = event
 
-    def positioned(event):
-        return line_tag(event.text, "pos") is not None or line_tag(event.text, "move") is not None
-
     def template_layout(mid):
-        return not doc.members[mid].extra.get("source_style") and not positioned(bases[mid])
+        return not doc.members[mid].extra.get("source_style") and not _positioned(bases[mid])
 
-    lanes = {}
     for group in doc.groups:
         # Dialogue too: a sign converted to dialogue keeps the sign's layer for its translation, so the two
         # lines collide and libass pushes one past the other (top: the original above its translation).
@@ -666,18 +663,60 @@ def _finish_song_events(doc, events, owners, results):
                 for event in by_member[mid]:
                     if event.layer == layer:
                         event.layer += 1
-            if group.kind == "song":                    # dialogue may overlap on purpose (two speakers)
-                lanes.setdefault(member.lane, []).append((mid, base))
+    # Effect lines are placed glyph by glyph; their own line decides where they are drawn.
+    plain = {mid: results[mid].event for mid in bases if results[mid].fx_events}
+    for earlier, later, trimmed in _song_neighbours(doc, lambda mid: plain.get(mid, bases.get(mid))):
+        # Effect lines keep clear of their neighbours when generated (_generate_fx).
+        if not trimmed or results[earlier].fx_events or (
+                results[later].fx_events and results[later].fx_neighbours != "clip"):
+            continue
+        limit = plain.get(later, bases.get(later)).start
+        for event in by_member[earlier]:
+            event.end = min(event.end, limit)
+
+
+def _positioned(event) -> bool:
+    return line_tag(event.text, "pos") is not None or line_tag(event.text, "move") is not None
+
+
+def _song_neighbours(doc, event_of):
+    """Consecutive lyric lines of a lane drawn in the same place: (earlier, later, source times overlap).
+
+    Same place: same style and neither line has \\pos or \\move. event_of gives each member's line, or None.
+    An overlap over SONG_OVERLAP_LIMIT_CS, or half the shorter line, is simultaneous lyrics, not neighbours.
+    """
+    lanes = {}
+    for group in doc.groups:
+        if group.kind != "song" or "hidden" in group.flags:     # dialogue may overlap on purpose (two speakers)
+            continue
+        for mid in group.members:
+            event = event_of(mid)
+            if event is not None:
+                lanes.setdefault(doc.members[mid].lane, []).append((mid, event))
+    pairs = []
     for lane in lanes.values():
         lane.sort(key=lambda pair: pair[1].start)
-        for (mid, earlier), (_later_mid, later) in zip(lane, lane[1:]):
+        for (mid, earlier), (later_mid, later) in zip(lane, lane[1:]):
+            if (earlier.style != later.style or _positioned(earlier) or _positioned(later)
+                    or not earlier.start < later.start):
+                continue
             overlap = earlier.end - later.start
             shorter = min(earlier.end - earlier.start, later.end - later.start)
-            if (earlier.style == later.style and not positioned(earlier) and not positioned(later)
-                    and 0 < overlap <= SONG_OVERLAP_LIMIT_CS and 2 * overlap < shorter
-                    and earlier.start < later.start):
-                for event in by_member[mid]:
-                    event.end = min(event.end, later.start)
+            if overlap <= 0:
+                pairs.append((mid, later_mid, False))
+            elif overlap <= SONG_OVERLAP_LIMIT_CS and 2 * overlap < shorter:
+                pairs.append((mid, later_mid, True))
+    return pairs
+
+
+def _shown_until(results, earlier, trimmed, later) -> int:
+    """Milliseconds when the earlier of two same-place lyric lines leaves the screen."""
+    mo = results[earlier]
+    if mo.fx_events:
+        return max(event.end for event in mo.fx_events) * 10
+    end = mo.event.end * 10
+    # _finish_song_events cuts a plain earlier line at the start of an effect line that keeps clear.
+    return min(end, results[later].event.start * 10) if trimmed else end
 
 
 def _warn_merged_width(out, doc, results, mids, measure_cache, runner=None):
@@ -709,6 +748,7 @@ def _generate_fx(out, doc, results, mids, measure_cache, runner=None):
     # Subpixel bearings keep isolated glyphs within 1 px of the original line.
     with Measurer(out, cache_path=measure_cache, raster_scale=4, runner=runner) as measurer:
         gen = RubyGenerator(out, measurer)
+        pending = []
         for mid in mids:
             mo, m = results[mid], doc.members[mid]
             effect = get_effect(mo.kview.kind)
@@ -802,6 +842,22 @@ def _generate_fx(out, doc, results, mids, measure_cache, runner=None):
                             out.style(mo.event.style) or Style.new(mo.event.style),
                             glyphs, params, an, gen.origin(mo.event, VisibleText(mo.event.text).line_count),
                             FxContext.seeded(mid, {"preset": effect.name, **params}))
+            mo.fx_neighbours = params["neighbours"]
+            pending.append((mid, effect, params, ctx))
+
+        # Earlier lines first: a line's lead-in waits until the same-place line before it has gone.
+        neighbours = _song_neighbours(doc, lambda mid: results[mid].event if mid in results
+                                      and results[mid].event.kind == "Dialogue" else None)
+        following = {earlier: later for earlier, later, _trimmed in neighbours}
+        previous = {later: (earlier, trimmed) for earlier, later, trimmed in neighbours}
+        for mid, effect, params, ctx in sorted(pending, key=lambda item: item[3].start):
+            mo, m = results[mid], doc.members[mid]
+            if mo.ktv_slot is None and params["neighbours"] == "clip":
+                if mid in following:
+                    ctx.not_after = results[following[mid]].event.start * 10
+                if mid in previous:
+                    earlier, trimmed = previous[mid]
+                    ctx.not_before = min(ctx.start, _shown_until(results, earlier, trimmed, mid))
             try:
                 mo.fx_events = effect.generate(ctx)
                 mo.warnings.extend(ctx.warnings)

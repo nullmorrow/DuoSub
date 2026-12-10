@@ -34,11 +34,10 @@ class FearEffect(Effect):
         glyphs = [g for g in ctx.glyphs if g.beats]
         if not glyphs:
             return []
-        start = rounded_ms(max(0, ctx.start - p["lead_in_ms"]))
         # Shared boundaries keep every ruby piece locked to its base, even when
         # the kana and kanji have different final mora timings.
         last = max(z for g in glyphs for _, _, z in g.beats)
-        end = rounded_ms(last + p["keep_after_ms"] if p["keep_after_ms"] else max(ctx.end, last))
+        start, end = (rounded_ms(t) for t in ctx.span(last))
         if end <= start:
             return []
         interval = math.ceil(p["interval_ms"] / 10) * 10

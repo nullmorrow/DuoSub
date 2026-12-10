@@ -19,12 +19,11 @@ class BasicEffect(Effect):
                 continue
             below = self.name == "glow" or (self.name == "wipe" and p["soft_edge"])
             layer = max(1 if below else 0, g.event.layer)
-            start = max(0, ctx.start - p["lead_in_ms"])
             last = max(z for _, _, z in g.beats)
-            end = max(ctx.end, last) if not p["keep_after_ms"] else last + p["keep_after_ms"]
+            start, end = ctx.span(last)
             if self.name == "fade":
                 start = min(g.beats[0][1], start + char_index * p["stagger_ms"])
-                end = last + p["fade_out_ms"]
+                start, end = ctx.within(start, last + p["fade_out_ms"])
             fi, fo = min(p["fade_in_ms"], (end-start)//2), min(p["fade_out_ms"], (end-start)//2)
             tags = (f"\\1c{unsung}{unsung_alpha}" if self.name in ("color", "wipe") else paint(ctx, g, start))
             tags += f"\\fad({fi},{fo})"
@@ -54,7 +53,7 @@ class BasicEffect(Effect):
                     tags += transform(t, t+min(100, duration), f"\\3c{color(p['glow_color'])}")
                     if not p["keep_glow"]:
                         tags += transform(t+duration, t+duration+100, "\\3c" + color(ctx.style.get("OutlineColour")))
-                    glow_spans.append((rounded_ms(a), rounded_ms(end if p["keep_glow"] else z)))
+                    glow_spans.append(ctx.within(rounded_ms(a), rounded_ms(end if p["keep_glow"] else z)))
                 elif self.name == "wipe":
                     x0, y0, x1, y1 = g.box
                     pad = max(2, ctx.style.outline + ctx.style.shadow + 2)

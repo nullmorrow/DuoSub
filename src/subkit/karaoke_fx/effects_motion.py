@@ -17,11 +17,7 @@ def _move(x0, y0, x1, y1, a, z):
 
 
 def _span(ctx, g):
-    p = ctx.params
-    last = max(z for _, _, z in g.beats)
-    start = max(0, ctx.start - p["lead_in_ms"])
-    end = last + p["keep_after_ms"] if p["keep_after_ms"] else max(ctx.end, last)
-    return start, end
+    return ctx.span(max(z for _, _, z in g.beats))
 
 
 def _paint(ctx, g, start, end):
@@ -190,6 +186,8 @@ class MotionEffect(Effect):
             for index, a, z in g.beats:
                 beats.setdefault((index, a, z), []).append(g)
         for (_, a, _), glyphs in sorted(beats.items()):
+            if ctx.not_after is not None and a >= ctx.not_after:
+                continue                    # the next line in this place is already up
             for _ in range(p["count"]):
                 g = ctx.rng.choice(glyphs)
                 x = ctx.rng.uniform(g.box[0], g.box[2])

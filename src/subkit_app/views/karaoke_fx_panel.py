@@ -14,7 +14,8 @@ from subkit.karaoke_fx.ktv import PARAMETERS
 from .. import help as app_help
 
 CHOICE_LABELS = {"off": "关闭", "corners": "左上 / 右下", "stacked": "上下两行居中",
-                 "right": "左→右", "up": "下→上"}
+                 "right": "左→右", "up": "下→上",
+                 "clip": "不叠：前一句先消失", "overlap": "允许叠（旧版效果）"}
 
 
 class ColorList(QWidget):

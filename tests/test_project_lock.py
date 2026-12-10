@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime
+import errno
 import gc
 from io import StringIO
 import json
@@ -378,6 +379,26 @@ assert lock.path.read_bytes() == before
         self.assertTrue(str(caught.exception).startswith("无法确认《试验工程》有没有在 DuoSub 里打开："))
         self.assertIsInstance(caught.exception.__cause__, OSError)
         self.assertEqual(self.lock_path.parent.read_bytes(), b"user data")
+
+    def test_hard_linked_lock_file_is_refused_with_readable_reason(self):
+        user_file = self.scratch / "用户文件.txt"
+        user_file.write_bytes(b"user data")
+        self.lock_path.parent.mkdir()
+        os.link(user_file, self.lock_path)
+        with self.assertRaises(instance.ProjectUnknown) as caught:
+            instance.require_project_closed(self.root, episodes=())
+        self.assertEqual(str(caught.exception),
+                         f"无法确认《试验工程》有没有在 DuoSub 里打开：锁文件 {self.root.resolve() / 'cache' / 'duosub.lock'} "
+                         "有多个硬链接，可能被其他程序占用，几秒后重试")
+        cause = caught.exception.__cause__
+        self.assertIsInstance(cause, OSError)
+        self.assertEqual(cause.errno, errno.EINVAL)
+        self.assertEqual(user_file.read_bytes(), b"user data")
+        self.assertIsNone(instance.held_project_lock(self.root))
+        self.lock_path.unlink()
+        with patch.object(instance, "duosub_running", return_value=False), \
+                instance.require_project_closed(self.root, episodes=()):
+            self.assertEqual(user_file.read_bytes(), b"user data")
 
     def test_missing_project_file_and_name_fallback(self):
         root = self.scratch / "文件夹名"

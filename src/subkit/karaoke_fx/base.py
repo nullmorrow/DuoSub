@@ -47,6 +47,8 @@ COMMON = {
     "keep_after_ms": Parameter("int", 0, "唱完后保留（毫秒）", 0, 10000),
     "fade_in_ms": Parameter("int", 150, "淡入（毫秒）", 0, 10000),
     "fade_out_ms": Parameter("int", 150, "淡出（毫秒）", 0, 10000),
+    # Lyric lines drawn in the same place (export._song_neighbours). "overlap" keeps the 0.34.5 output.
+    "neighbours": Parameter("choice", "clip", "同一位置的前后句", choices=("clip", "overlap")),
     "follow_furigana": Parameter("bool", True, "振假名跟着"),
     "follow_translation": Parameter("bool", True, "翻译行跟着"),
 }
@@ -82,11 +84,31 @@ class FxContext:
     owners: list[dict] = field(default_factory=list)
     event_cap: int = 2000
     warnings: list[str] = field(default_factory=list)
+    # Milliseconds. The previous line in the same place is shown until not_before; the next one starts at not_after.
+    not_before: int | None = None
+    not_after: int | None = None
 
     @staticmethod
     def seeded(member: str, params: dict) -> random.Random:
+        # The neighbour mode only trims times; random particles and shakes stay as in 0.34.5.
+        params = {key: value for key, value in params.items() if key != "neighbours"}
         raw = json.dumps([member, params], ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         return random.Random(int.from_bytes(hashlib.sha256(raw.encode("utf-8")).digest(), "big"))
+
+    def within(self, start, end):
+        """Keep a span clear of the same-place lines before and after this one."""
+        if self.not_before is not None:
+            start = max(start, self.not_before)
+        if self.not_after is not None:
+            end = min(end, self.not_after)
+        return start, end
+
+    def span(self, last):
+        """The line's own events: lead-in before it, then the line end or keep-after past its last beat."""
+        p = self.params
+        start = max(0, self.start - p["lead_in_ms"])
+        end = last + p["keep_after_ms"] if p["keep_after_ms"] else max(self.end, last)
+        return self.within(start, end)
 
     def emit(self, events, glyph, start, end, tags="", *, layer=None, position=None):
         # Match export.ms_to_cs; do not manufacture zero-duration dialogue lines.

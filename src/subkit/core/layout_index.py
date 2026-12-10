@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
@@ -342,6 +343,95 @@ class LayoutIndex:
             if geom.rect is not None and geom.move_delta is not None:
                 geom.end = geom.rect.moved(*geom.move_delta)
         return results
+
+    def collision_boxes(self, indices: Sequence[int]) -> dict[int, tuple[int, Rect]]:
+        """Batch libass layout rectangles, including border padding, at PlayRes scale.
+
+        BorderStyle 4 paints the renderer's own collision rectangle. Give the
+        probe an opaque background, transparent glyphs and zero shadow to
+        measure the rectangle through the same cache and raster path as ink.
+        Recentering at an integer anchor quantizes fractional positions;
+        edges at half-pixel anchors or outside the frame can differ by a pixel.
+        """
+        if not indices:
+            return {}
+        probe = AssDocument()
+        probe.style_format = self.ass.style_format
+        probe.styles = [style.copy() for style in self.ass.styles]
+        if probe.style("Default") is None:
+            probe.styles.append(Style.new("Default"))
+        for style in probe.styles:
+            style.set("BorderStyle", 4)
+            style.set("PrimaryColour", "&HFF000000")
+            style.set("SecondaryColour", "&HFF000000")
+            style.set("OutlineColour", "&HFF000000")
+            style.set("BackColour", "&H00FFFFFF")
+            style.set("Shadow", 0)
+            style.set("Angle", 0)
+
+        width, height = self.playres
+        for name in ("LayoutResX", "LayoutResY"):
+            if value := self.ass.info(name):
+                probe.set_info(name, value)
+        probe.set_info("PlayResX", width)
+        probe.set_info("PlayResY", height)
+        wrap = int(self.ass.info("WrapStyle") or 0)
+        legacy_alignment = {1: 1, 2: 2, 3: 3, 4: 7, 5: 7, 6: 8, 7: 9, 8: 7, 9: 4, 10: 5, 11: 6}
+        layout_tags = FONT_TAGS | {"r", "q", "p", "pbo", "bord", "xbord", "ybord"}
+        style_keys = {style.name: sha256(style.to_line(probe.style_format).encode("utf-8")).hexdigest()
+                      for style in probe.styles}
+        requests = []
+        anchors = []
+        for i in indices:
+            self.measurer.runner.check_cancelled()
+            event = self.ass.events[i]
+            style = probe.style(event.style) or probe.style("Default")
+            an = style.alignment if 1 <= style.alignment <= 9 else 2
+            # Reset the ink probe's white foreground and zero border before
+            # applying the event's layout overrides.
+            text = [r"{\r}"]
+            aligned = False
+            for token in tokenize(event.text):
+                if token.kind == "tags":
+                    tags = []
+                    for tag in token.tags:
+                        if tag.name in ("an", "a") and not aligned:
+                            number = tag.num() or 0
+                            value = int(number) if math.isfinite(number) else 0
+                            if tag.name == "a":
+                                value = legacy_alignment.get(value, 0)
+                            if 1 <= value <= 9:
+                                an = value
+                            aligned = True
+                        if tag.name in layout_tags:
+                            tags.append(tag.raw)
+                        if tag.name == "r" and (restored := probe.style(tag.arg.strip())) is not None:
+                            # The ink cache already keys the base style. Include
+                            # the state of styles reached through named resets.
+                            text.append("{" + style_keys[restored.name] + "}")
+                    if tags:
+                        text.append("{" + "".join(tags) + "}")
+                elif token.kind != "comment":
+                    text.append(token.raw)
+            left = event.margin_l or int(style.num("MarginL"))
+            right = event.margin_r or int(style.num("MarginR"))
+            vertical = event.margin_v or int(style.num("MarginV"))
+            available = max(1, width - left - right)
+            x = (left, left + available / 2, width - right)[(an - 1) % 3]
+            y = (height - vertical, height / 2, vertical)[(an - 1) // 3]
+            anchors.append((an, x, y))
+            extent = max(64, style.fontsize * style.scale_y / 100 * 3)
+            requests.append(InkRequest(style.name, "".join(text), an, available, extent))
+
+        with Measurer(probe, ffmpeg=self.measurer.ffmpeg, runner=self.measurer.runner,
+                      cache_path=self.measure_cache, wrap_style=wrap) as measurer:
+            boxes = measurer.ink_boxes(requests)
+        return {
+            i: (an, Rect(math.floor(x + box.x0), math.floor(y + box.y0),
+                         math.floor(x + box.x1), math.floor(y + box.y1)))
+            for i, (an, x, y), box in zip(indices, anchors, boxes, strict=True)
+            if box is not None and box.width > 0 and box.height > 0
+        }
 
     def precise_geometry(self, indices: Sequence[int]) -> list[LineGeom]:
         """Capture measured frames and origins even for untransformed lines."""

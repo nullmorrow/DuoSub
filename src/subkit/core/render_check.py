@@ -8,7 +8,7 @@ import re
 import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from subprocess import SubprocessError
 from typing import Any
 
@@ -24,6 +24,7 @@ from . import fontcheck
 from .layout_index import LayoutIndex
 from .merge import MergeSettings
 from .readonly import ReadOnlyEpisode
+from .render_collisions import build_collision_events, place
 from .workspace import Episode
 
 
@@ -37,6 +38,7 @@ _GEOMETRY_KINDS = frozenset(KINDS[6:])
 _DIALOGUE_ROLES = frozenset(("dialogue", "top", "alt"))
 _DELAY = re.compile(r"\s*([+-]?[0-9]+)")
 _FALLBACK_FPS = FALLBACK_FPS
+_ANNOTATION_LABELS = {"ruby": "振假名", "pinyin": "拼音", "gloss": "注释"}
 
 
 @dataclass(frozen=True)
@@ -456,46 +458,133 @@ def _size_issue(eid, line, direction, ass, dialogue_styles, settings):
     return None
 
 
-def _pair_issues(eid, direction, lines, geoms, kinds, settings, runner):
+def _overlap_size(a, b):
+    return min(a.x1, b.x1) - max(a.x0, b.x0), min(a.y1, b.y1) - max(a.y0, b.y0)
+
+
+def _pair_detail(other, time, width, height):
+    return {"other_row": other.row, "other_group": other.group.id,
+            "other_member": other.member.id if other.member else None,
+            "overlap_ms": time, "width_px": width, "height_px": height}
+
+
+def _imported_annotation_pair(a: _Line, b: _Line) -> bool:
+    first, second = a.event, b.event
+    if first.start != second.start or first.end != second.end or first.style == second.style:
+        return False
+    # Imported annotation styles belong to their own members. Generated
+    # annotations use a style distinct from the member's base style.
+    for line in (a, b):
+        if line.owner_kind in _ANNOTATION_LABELS:
+            if line.member is None or line.member.style != line.event.style:
+                return False
+    return (first.style.removesuffix(".Ruby").removesuffix(".Gloss")
+            == second.style.removesuffix(".Ruby").removesuffix(".Gloss"))
+
+
+def _pair_issues(eid, direction, lines, geoms, placements, kinds, settings, runner):
+    by_index = {line.index: line for line in lines}
+    ordered = sorted((line for line in lines if line.index in geoms and geoms[line.index].rect is not None),
+                     key=lambda line: (line.event.start, line.row, line.index))
+    actual = dict(geoms)
+    pushes = {}
+    for line in ordered:
+        placement = placements.get(line.index)
+        if line.owner_kind == "base" and placement is not None and placement.shift_px:
+            geom = geoms[line.index]
+            shift = placement.shift_px
+            actual[line.index] = replace(geom, rect=geom.rect.moved(0, shift),
+                                         end=geom.end.moved(0, shift) if geom.end is not None else None)
+            pusher = by_index.get(placement.pushed_by)
+            pushes[line.index] = {"pushed_by_row": pusher.row if pusher else None, "shift_px": shift}
+
     active = []
-    for line in sorted(lines, key=lambda line: (line.event.start, line.row, line.index)):
+    overlapping = set()
+    annotations = defaultdict(set)
+    issues = {}
+    for line in ordered:
         runner.check_cancelled()
-        geom = geoms[line.index]
-        if geom.rect is None or line.owner_kind != "base":
-            continue
         active = [prior for prior in active
                   if (prior.event.end - line.event.start) * 10 >= settings.overlap_ms]
         for prior in active:
-            if prior.group.id == line.group.id or (line.member is not None and line.member is prior.member):
-                continue
             time = (min(prior.event.end, line.event.end) - line.event.start) * 10
-            if time < settings.overlap_ms:
+            if time <= 0 or time < settings.overlap_ms:
                 continue
-            # Imported ASS may include its own ruby as independent source events.
-            if (prior.event.start == line.event.start and prior.event.end == line.event.end
-                    and (line.event.style in (prior.event.style + ".Ruby", prior.event.style + ".Gloss")
-                         or prior.event.style in (line.event.style + ".Ruby", line.event.style + ".Gloss"))):
-                continue
-            other = geoms[prior.index]
-            if geom.positioned or other.positioned:
-                kind, severity = "overlap", "error"
-            elif (geom.alignment == other.alignment and line.group.kind != "song" and prior.group.kind != "song"):
-                kind, severity = "stack", "warn"
+            same_member = line.member is not None and line.member is prior.member
+            if line.index in pushes:
+                reported, other = line, prior
+            elif prior.index in pushes:
+                reported, other = prior, line
             else:
+                if same_member or prior.group.id == line.group.id:
+                    continue
+                reported, other = line, prior
+            annotation = _ANNOTATION_LABELS.get(other.owner_kind)
+            if same_member and annotation:
+                annotations[reported.index].add(other.owner_kind)
+            if not same_member and _imported_annotation_pair(prior, line):
                 continue
-            if kind not in kinds:
-                continue
-            a, b = other.rect, geom.rect
-            width = min(a.x1, b.x1) - max(a.x0, b.x0)
-            height = min(a.y1, b.y1) - max(a.y0, b.y0)
+            width, height = _overlap_size(actual[prior.index].rect, actual[line.index].rect)
             if min(width, height) <= settings.overlap_px:
                 continue
-            detail = {"other_row": prior.row, "other_group": prior.group.id,
-                      "other_member": prior.member.id if prior.member else None,
-                      "overlap_ms": time, "width_px": width, "height_px": height}
-            summary = f"与第 {prior.row} 行互压" if kind == "overlap" else f"与第 {prior.row} 行叠放"
-            yield line.issue(eid, kind, severity, detail, summary, direction)
+            overlapping.update((line.index, prior.index))
+            if "overlap" not in kinds:
+                continue
+            push = pushes.get(reported.index, {})
+            key = reported.row, other.row, other.owner_kind if annotation else None
+            if key in issues and (not push or "pushed_by_row" in issues[key][1].detail):
+                continue
+            detail = _pair_detail(other, time, width, height) | push
+            if other.group.id == reported.group.id:
+                lane = other.member.lane if other.member else None
+                target = "本行的" + (annotation or {"translation": "译文", "original": "原文"}.get(lane, "另一句"))
+            else:
+                target = f"第 {other.row} 行" + (f"的{annotation}" if annotation else "")
+            summary = f"与{target}互压"
+            if push:
+                row = push["pushed_by_row"]
+                summary = (f"被第 {row} 行推开后" if row is not None else "被推开后") + summary
+            issues[key] = (reported.index, reported.issue(eid, "overlap", "error", detail, summary, direction))
         active.append(line)
+
+    for line in ordered:
+        runner.check_cancelled()
+        if line.index not in pushes:
+            continue
+        push = pushes[line.index]
+        row = push["pushed_by_row"]
+        # A push of a few pixels leaves the furigana visibly in place; treat it like any other push.
+        line_annotations = annotations.get(line.index)
+        if line_annotations and abs(push["shift_px"]) > settings.overlap_px:
+            if "overlap" in kinds:
+                for kind, label in _ANNOTATION_LABELS.items():
+                    key = line.row, line.row, ("separated", kind)
+                    if kind not in line_annotations or key in issues:
+                        continue
+                    prefix = f"被第 {row} 行推开" if row is not None else "被推开"
+                    detail = {**push, "annotation_kind": kind}
+                    summary = f"{prefix}，和自己的{label}分开"
+                    issues[key] = (line.index, line.issue(eid, "overlap", "error", detail, summary, direction))
+            continue
+        if "stack" not in kinds or line.index in overlapping or line.group.kind == "song":
+            continue
+        other = by_index.get(placements[line.index].pushed_by)
+        if other is None or other.group.kind == "song":
+            continue
+        key = line.row, other.row, "stack"
+        other_geom = geoms.get(other.index)
+        if key in issues or other_geom is None or other_geom.rect is None:
+            continue
+        time = (min(line.event.end, other.event.end) - max(line.event.start, other.event.start)) * 10
+        # Stack retains the existing threshold on the original ink overlap.
+        width, height = _overlap_size(geoms[line.index].rect, other_geom.rect)
+        if time >= settings.overlap_ms and min(width, height) > settings.overlap_px:
+            detail = _pair_detail(other, time, width, height) | push
+            summary = f"与第 {other.row} 行叠放"
+            issues[key] = (line.index, line.issue(eid, "stack", "warn", detail, summary, direction))
+
+    for _, issue in sorted(issues.values(), key=lambda item: (item[1].start, item[1].row, item[0])):
+        yield issue
 
 
 def _geometry_issues(episode, direction, ass, report, lines, kinds, settings, cache, ffmpeg, runner):
@@ -522,7 +611,7 @@ def _geometry_issues(episode, direction, ass, report, lines, kinds, settings, ca
                 yield issue
         if ordinary and "wrap" in kinds:
             wrapping.add(line.index)
-        if line.index in wrapping or "out_of_frame" in spatial or (pair_checks and line.owner_kind == "base"):
+        if line.index in wrapping or "out_of_frame" in spatial or pair_checks:
             candidates.append(line)
     if not candidates:
         return
@@ -530,6 +619,7 @@ def _geometry_issues(episode, direction, ass, report, lines, kinds, settings, ca
     try:
         geoms = index.ink_geometry([line.index for line in candidates], bounds=bool(spatial), wrap=wrapping,
                                    move_end="out_of_frame" in spatial)
+        placements = place(build_collision_events(ass, index)) if pair_checks else {}
     finally:
         index.close()
     width, height = ass.playres
@@ -549,7 +639,7 @@ def _geometry_issues(episode, direction, ass, report, lines, kinds, settings, ca
                           "available_width_px": geom.available}
                 yield line.issue(episode.id, "wrap", "warn", detail, f"预计折为 {estimate} 行", direction)
     if pair_checks:
-        yield from _pair_issues(episode.id, direction, candidates, geoms, pair_checks, settings, runner)
+        yield from _pair_issues(episode.id, direction, lines, geoms, placements, pair_checks, settings, runner)
 
 
 def _export_for_check(episode, direction, runner):
@@ -612,7 +702,7 @@ def check_episode(episode: Episode, *, directions: Iterable[str] = DIRECTIONS, k
             try:
                 issues.extend(_geometry_issues(episode, direction, ass, report, lines, geometry,
                                                settings, cache, ffmpeg, runner))
-            except RuntimeError as exc:
+            except (RuntimeError, OSError, SubprocessError) as exc:
                 raise RenderCheckError(f"{episode.id} · {direction} · 无法测量字幕布局：{exc}") from exc
         if selected <= _TIMING_KINDS:
             break

@@ -131,9 +131,19 @@ def _posix_lock(stream, path: Path, opened) -> bool:
     return True
 
 
+class LockFileUnsafe(OSError):
+    """A lock path that could lead to another file. Still EINVAL; str() is the reason shown to people."""
+
+    def __init__(self, path, reason: str):
+        super().__init__(errno.EINVAL, reason, str(path))
+
+    def __str__(self) -> str:
+        return f"锁文件 {self.filename} {self.strerror}"
+
+
 def _open_locked_file(path: Path):
     if path.resolve() != path:
-        raise OSError(errno.EINVAL, os.strerror(errno.EINVAL), str(path))
+        raise LockFileUnsafe(path, "的路径经过链接或重定向，为免改到别的文件，没有使用它")
     while True:
         # The Windows CRT shares reads and writes, but denies deletion while
         # any contender has this file open.
@@ -141,9 +151,11 @@ def _open_locked_file(path: Path):
         acquired = False
         try:
             opened = os.fstat(stream.fileno())
-            if not stat.S_ISREG(opened.st_mode) or opened.st_nlink > 1:
-                # Truncating a hard link could overwrite a user's real file.
-                raise OSError(errno.EINVAL, os.strerror(errno.EINVAL), str(path))
+            # Truncating a hard link could overwrite a user's real file.
+            if not stat.S_ISREG(opened.st_mode):
+                raise LockFileUnsafe(path, "不是普通文件，为免改到别的文件，没有使用它")
+            if opened.st_nlink > 1:
+                raise LockFileUnsafe(path, "有多个硬链接，可能被其他程序占用，几秒后重试")
             if os.name == "nt":
                 _windows_lock(stream.fileno(), acquire=True)
             elif not _posix_lock(stream, path, opened):
