@@ -28,6 +28,9 @@ from subkit_app.views.source_panel import SourcePanel
 
 class TextOriginUI(unittest.TestCase):
     setUpClass = ui.HelpTests.__dict__["setUpClass"]
+    # These are the phase-one checks: no history recorder, so no writer colours or version counts.  Tests in other
+    # modules borrow setUp below and keep their recorder.
+    without_history = True
 
     def setUp(self):
         ui.HelpTests.setUp(self)
@@ -44,6 +47,8 @@ class TextOriginUI(unittest.TestCase):
         self.saved_document = (self.episode.dir / "document.json").read_bytes()
         self.window.open_project(self.project.root)
         self.assertIsNotNone(self.window.session)
+        if getattr(self, "without_history", False):
+            self.session.episode.text_history.detach()
 
     def dispose(self):
         with patch.object(self.window, "_ask_save", return_value=QMessageBox.StandardButton.Discard):
@@ -61,7 +66,8 @@ class TextOriginUI(unittest.TestCase):
         return self.window.model.index(self.window.model.row_of(gid), column)
 
     def mark(self, gid, column):
-        return self.index(gid, column).data(ORIGIN_ROLE)
+        mark = self.index(gid, column).data(ORIGIN_ROLE)
+        return mark[0] if mark is not None else None
 
     def filtered_groups(self):
         proxy = self.window.proxy
@@ -76,12 +82,14 @@ class TextOriginUI(unittest.TestCase):
         names = [a.text() for a in view.actions()]
         self.assertLess(names.index("改动记号"), names.index("观剧模式选项"))
         marks = next(a for a in view.actions() if a.text() == "改动记号")
-        listing, = marks.menu().actions()
-        all_marks, no_marks = listing.menu().actions()
-        for action in (marks, listing, all_marks, no_marks):
+        listing, baseline = marks.menu().actions()
+        self.assertEqual(baseline.text(), "对比基准")
+        all_marks, manual_marks, no_marks = listing.menu().actions()
+        for action in (marks, listing, all_marks, manual_marks, no_marks):
             self.assertEqual(action.property("help_anchor"), "text-changes")
         self.assertIn("text-changes", HELP_ANCHORS)
-        self.assertEqual((listing.text(), all_marks.text(), no_marks.text()), ("列表", "全部改过的行", "不显示"))
+        self.assertEqual((listing.text(), all_marks.text(), manual_marks.text(), no_marks.text()),
+                         ("列表", "全部改过的行", "只标手改", "不显示"))
         return all_marks, no_marks
 
     def test_fresh_merge_has_no_marks_and_viewing_preserves_files(self):
@@ -227,11 +235,11 @@ class TextOriginUI(unittest.TestCase):
         with patch.object(w, "_ask_save", return_value=QMessageBox.StandardButton.Discard):
             w.close_project()
         other_window.open_project(self.project.root)
-        self.assertFalse(other_window.model.show_origin_marks)
+        self.assertEqual(other_window.model.list_marks_mode, "off")
         all_restored.trigger()
         self.assertEqual((all_restored.isChecked(), off_restored.isChecked()), (True, False))
         self.assertEqual(restored.value("marks/list"), "all")
-        self.assertTrue(other_window.model.show_origin_marks)
+        self.assertEqual(other_window.model.list_marks_mode, "all")
 
     def test_delegate_paints_only_the_expected_solid_or_dashed_pixels(self):
         cn = self.member("你好啊")
@@ -246,7 +254,7 @@ class TextOriginUI(unittest.TestCase):
         option.widget = table
 
         def render(gid, column, marks):
-            model.show_origin_marks = marks
+            model.list_marks_mode = "all" if marks else "off"
             image = QImage(64, 28, QImage.Format.Format_RGB32)
             image.fill(QColor("white"))
             painter = QPainter(image)

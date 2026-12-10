@@ -17,7 +17,9 @@ from subkit.core.editor_text import editing_text, editor_position, ordinary_offs
 
 import bisect
 from copy import deepcopy
+from dataclasses import dataclass
 from html import escape
+from math import hypot
 from pathlib import Path
 import threading
 import time
@@ -36,6 +38,7 @@ from subkit.proc import CancelledError, KillableRun
 from . import pool as job_pool
 from .player.mpv import MpvWidget
 from .transform_tool import Drag, TransformMember, TransformTool
+from .views.group_table import MANUAL_MARK_COLOR, UNKNOWN_MARK_COLOR, mark_writer
 
 OV_GHOST, OV_SELECT, OV_HOVER, OV_DRAG, OV_TRANSFORM, OV_BAR = 5, 10, 11, 12, 13, 20
 OV_SPEAKER = 14
@@ -47,14 +50,32 @@ HOVER_COLOR = "&HFFFFFF&"
 FRAME_DEFAULT = "#3EA6FF"       # 视图 → 观剧模式选项 → 字幕外框颜色… (SELECT_COLOR as #RRGGBB)
 PAUSE_BORDER_DEFAULT = "#FF3B30"   # 视图 → 观剧模式选项 → 画面边框颜色… (red: stopped; apart from blue frames, gold drag)
 CHANGE_MARK_COLOR_DEFAULT = "#2DA44E"
-CHANGE_MARK_STYLES = (("off", "不显示"), ("selected", "选中时小标"),
+CHANGE_MARK_STYLES = (("off", "不显示"), ("badge", "小标"),
                       ("dot", "角上小圆点"), ("frame", "绿色方框"))
+# 0.34.7 drew badges only on the paused, selected group ("selected"); since 0.34.8 they follow the line on screen.
+CHANGE_MARK_STYLE_ALIASES = {"selected": "badge"}
 
 
 def ass_rgb(hex_rgb: str) -> str:
     """#RRGGBB → the &HBBGGRR& form used by override tags."""
     h = hex_rgb.lstrip("#").upper()
     return f"&H{h[4:6]}{h[2:4]}{h[0:2]}&"
+
+
+_WRITER_MARK_COLORS = {
+    "manual": ass_rgb(MANUAL_MARK_COLOR),
+    "manual_overwritten": ass_rgb(MANUAL_MARK_COLOR),
+    "unknown": ass_rgb(UNKNOWN_MARK_COLOR),
+    "before_history": ass_rgb(UNKNOWN_MARK_COLOR),
+}
+
+
+@dataclass(frozen=True)
+class _ChangeBadge:
+    rect: Rect
+    member_id: str
+    tip: str
+    writer: str | None
 
 
 class VideoMapper:
@@ -91,10 +112,30 @@ def box_event(x0: float, y0: float, x1: float, y1: float, *, color: str, width: 
             f"m {x0:.1f} {y0:.1f} l {x1:.1f} {y0:.1f} l {x1:.1f} {y1:.1f} l {x0:.1f} {y1:.1f}{{\\p0}}")
 
 
-def quad_event(points, *, color: str, width: float = 2.0, fill_alpha: str = "&HFF&") -> str:
-    path = " l ".join(f"{x:.1f} {y:.1f}" for x, y in points)
+def quad_event(points, *, color: str, width: float = 2.0, fill_alpha: str = "&HFF&", dashed: bool = False) -> str:
+    if dashed:
+        path = _ass_dashed_quad(points, width)
+        # Open segments get a libass stroke on both sides. The solid outline shows only the outer stroke.
+        width /= 2
+    else:
+        path = "m " + " l ".join(f"{x:.1f} {y:.1f}" for x, y in points)
     return (f"{{\\an7\\pos(0,0)\\bord{width:g}\\shad0\\1c{color}\\1a{fill_alpha}\\3c{color}\\p1}}"
-            f"m {path}{{\\p0}}")
+            f"{path}{{\\p0}}")
+
+
+def _ass_dashed_quad(points, width: float) -> str:
+    segments = []
+    for (x, y), (x1, y1) in zip(points, points[1:] + points[:1]):
+        dx, dy = x1 - x, y1 - y
+        length = hypot(dx, dy)
+        if not length:
+            continue
+        count = max(1, int(length / (6 * width)))
+        for i in range(count):
+            start = (i + 1 / 6) / count
+            end = (i + 5 / 6) / count
+            segments.append(f"m {x + start * dx:.1f} {y + start * dy:.1f} l {x + end * dx:.1f} {y + end * dy:.1f}")
+    return " ".join(segments)
 
 
 def _ass_colour(v: str) -> tuple[str, str]:
@@ -426,10 +467,10 @@ class WatchController(QObject):
         self.watch_mode = False                      # F10 / F11 (set by the main window)
         self.pause_border = True                     # 视图 → 观剧模式选项 → 暂停时显示画面边框
         self.pause_border_color = ass_rgb(PAUSE_BORDER_DEFAULT)   # 视图 → 观剧模式选项 → 画面边框颜色…
-        self.change_marks = "selected"
+        self.change_marks = "badge"                  # 视图 → 观剧模式选项 → 改动记号
         self.change_mark_color = ass_rgb(CHANGE_MARK_COLOR_DEFAULT)
         self._change_overlay = None
-        self._change_badges: list[tuple[Rect, str]] = []
+        self._change_badges: list[_ChangeBadge] = []
         self._change_tooltip = ""
         self.transform: Optional[TransformTool] = None
         self._transform_preview: Optional[TransformTool] = None
@@ -589,7 +630,7 @@ class WatchController(QObject):
             self.request_geometry()
         if self.selected or self.hover or self._speakers_enabled():
             self.redraw()
-        elif self.watch_mode and self.change_marks in ("dot", "frame") and self.transform is None:
+        elif self.watch_mode and self.change_marks != "off" and self.transform is None:
             self._draw_change_marks(self._mapper(), self._current_geoms())
 
     def request_geometry(self, extra: Optional[list[int]] = None) -> None:
@@ -1003,71 +1044,96 @@ class WatchController(QObject):
     def _draw_change_marks(self, mapper: VideoMapper, geoms: list[LineGeom]) -> None:
         style = self.change_marks
         session = getattr(self.parent(), "session", None)
-        selected_badges = style == "selected"
-        if (not self.watch_mode or not mapper.ok or session is None or style == "off" or
-                (selected_badges and (not self.player.paused or not self.selected))):
+        if not self.watch_mode or not mapper.ok or session is None or style == "off":
             self._publish_change_marks("")
             return
 
-        origins = {}
+        # Every style marks each changed line while it is on screen, playing or paused.
+        history = session.editor.history.recorder
+        statuses = {}
+        writers = {}
         lines = []
         for geom in geoms:
-            if geom.kind != "base" or (selected_badges and geom.group != self.selected):
+            if geom.kind != "base":
                 continue
-            origin = session.origins.get(geom.member)
-            if origin is not None and origin.status in (CHANGED, NEW):
-                origins[geom.member] = origin
-                lines.append(geom)
+            mid = geom.member
+            status = session.marks.status(mid)
+            if status not in (CHANGED, NEW):
+                continue
+            if mid not in statuses:
+                statuses[mid] = status
+                member = session.doc.members.get(mid)
+                writers[mid] = history.mark_state(member) if history is not None and member is not None else None
+            lines.append(geom)
 
         color = self.change_mark_color
         if style == "frame":
-            events = (quad_event([mapper.to_osd(*p) for p in quad], color=color)
-                      for geom in lines for quad in geom.quads)
-            self._publish_change_marks("\n".join(events))
+            events = []
+            for geom in lines:
+                mid = geom.member
+                state = writers[mid]
+                frame_color = color if state == "manual" else _WRITER_MARK_COLORS.get(state, color)
+                width = {"manual": 4.0, "manual_overwritten": 3.0}.get(state, 2.0)
+                dashed = state == "manual_overwritten" or (history is not None and statuses[mid] == NEW)
+                events.extend(quad_event([mapper.to_osd(*p) for p in quad], color=frame_color,
+                                         width=width, dashed=dashed) for quad in geom.quads)
+            self._publish_change_marks("\n".join(events), writers=tuple(writers.items()))
             return
 
-        fill = f"{{\\an7\\pos(0,0)\\bord0\\shad0\\1c{color}\\1a&H00&\\p1}}"
         font = max(14, round(mapper.h * 0.022))
         size = font + 2 * max(3, round(font * 0.2))
         gap = max(3, round(mapper.h * 0.004))
-        radius = max(1, mapper.h * 5 / 1080)
-        events, badges = [], []
+        events, badges, visible_writers = [], [], []
         for mid, box in self._member_boxes(lines).items():
             x0, y0, x1, y1 = mapper.rect_to_osd(box)
             if x1 <= 0 or x0 >= mapper.w or y1 <= 0 or y0 >= mapper.h:
                 continue
+            state = writers[mid]
+            mark_color = _WRITER_MARK_COLORS.get(state, color)
+            fill = f"{{\\an7\\pos(0,0)\\bord0\\shad0\\1c{mark_color}\\1a&H00&\\p1}}"
             if style == "dot":
+                ring = 1.5 if state == "manual_overwritten" else 0
+                radius = max(1 + ring, mapper.h * 5 / 1080)
                 cx, cy = x0 - gap - radius, max(radius, y0)
                 if cx < radius:                      # at the left edge, stay above the line
                     cx, cy = max(radius, x0), y0 - gap - radius
                 if radius <= cy <= mapper.h - radius:
-                    events.append(fill + _ass_circle(cx, cy, radius) + r"{\p0}")
+                    if ring:
+                        fill = (f"{{\\an7\\pos(0,0)\\bord{ring:g}\\shad0\\1c{mark_color}"
+                                f"\\1a&HFF&\\3c{mark_color}\\3a&H00&\\p1}}")
+                    events.append(fill + _ass_circle(cx, cy, radius - ring) + r"{\p0}")
+                    visible_writers.append((mid, state))
                 continue
 
+            new = statuses[mid] == NEW
+            label = "新" if new else {"manual": "手改", "manual_overwritten": "被覆盖"}.get(state, "改")
+            width = size + (len(label) - 1) * font
             x, y = x1 + gap, max(0, min(y0, mapper.h - size))
-            if x + size > mapper.w:
-                x = x0 - gap - size
+            if x + width > mapper.w:
+                x = x0 - gap - width
             if x < 0:                                # a line spanning both edges: try above it
-                x, y = max(0, mapper.w - size), y0 - gap - size
-            if y < 0 or size > min(mapper.w, mapper.h):
+                x, y = max(0, mapper.w - width), y0 - gap - size
+            if y < 0 or width > mapper.w or size > mapper.h:
                 continue
-            badge = Rect(x, y, x + size, y + size)
-            new = origins[mid].status == NEW
-            tip = "新增的行（原字幕里没有）" if new else f"原字幕：{normalized(origins[mid].original or '')}"
-            badges.append((badge, tip))
+            badge = Rect(x, y, x + width, y + size)
+            origin = session.origins.get(mid)
+            original = origin.original if origin is not None else None
+            tip = "新增的行（原字幕里没有）" if original is None else f"原字幕：{normalized(original)}"
+            badges.append(_ChangeBadge(badge, mid, tip, state))
+            visible_writers.append((mid, state))
             events.append(fill + _ass_rounded_rect(badge, size / 5) + r"{\p0}")
-            label = "新" if new else "改"
             events.append(f"{{\\an5\\pos({badge.cx:.1f},{badge.cy:.1f})\\fnMicrosoft YaHei"
                           f"\\fs{font}\\bord0\\shad0\\1c&HFFFFFF&\\1a&H00&}}{label}")
-        self._publish_change_marks("\n".join(events), badges)
+        self._publish_change_marks("\n".join(events), badges, writers=tuple(visible_writers))
 
-    def _publish_change_marks(self, text: str, badges: Optional[list[tuple[Rect, str]]] = None) -> None:
+    def _publish_change_marks(self, text: str, badges: list[_ChangeBadge] | None = None, *,
+                              writers: tuple[tuple[str, str | None], ...] = ()) -> None:
         badges = badges or []
         if badges != self._change_badges:
             self._hide_change_tooltip()
             self._change_badges = badges
         # mpv needs the new ASS canvas size even when rounding leaves the path unchanged.
-        overlay = (self.player.mpv, self.player.osd.get("w"), self.player.osd.get("h"), text) if text else None
+        overlay = (self.player.mpv, self.player.osd.get("w"), self.player.osd.get("h"), text, writers) if text else None
         if overlay == self._change_overlay:
             return
         if overlay is None:
@@ -1076,13 +1142,25 @@ class WatchController(QObject):
             self.player.overlay(OV_CHANGE_MARKS, text)
         self._change_overlay = overlay
 
-    def _change_badge_at(self, p: QPointF) -> str:
-        for rect, tip in reversed(self._change_badges):
-            if rect.contains(p.x(), p.y()):
+    def _change_badge_at(self, p: QPointF) -> _ChangeBadge | None:
+        for badge in reversed(self._change_badges):
+            if badge.rect.contains(p.x(), p.y()):
                 # A badge beside one line can overlap another line. The subtitle keeps its hit.
                 x, y = self._mapper().to_script(p)
-                return "" if LayoutIndex.hit(self._current_geoms(), x, y, pad=0) else tip
-        return ""
+                return None if LayoutIndex.hit(self._current_geoms(), x, y, pad=0) else badge
+        return None
+
+    def _change_badge_tip(self, badge: _ChangeBadge) -> str:
+        session = self.parent().session
+        history = session.editor.history.recorder
+        member = session.doc.members.get(badge.member_id)
+        if history is None or member is None:
+            return badge.tip
+        writer = mark_writer(member, history, badge.writer)
+        entries = history.version_list(member, session.doc, session.origins.sources, include_prehistory=True)
+        if any(entry.record_id is not None for entry in entries):
+            writer += f" · 共 {len(entries)} 版"
+        return f"{badge.tip}\n{writer}"
 
     def _hide_change_tooltip(self) -> None:
         if self._change_tooltip and QToolTip.text() == self._change_tooltip:
@@ -1522,10 +1600,11 @@ class WatchController(QObject):
                 return
         if not self.enabled or self.ass is None:
             return
-        tip = self._change_badge_at(p) if not buttons else ""
-        if tip:
+        badge = self._change_badge_at(p) if not buttons else None
+        if badge is not None:
+            tip = self._change_badge_tip(badge)
             if "<" in tip:
-                tip = f"<qt>{escape(tip)}</qt>"
+                tip = "<qt>" + escape(tip).replace("\n", "<br>") + "</qt>"
             if tip != self._change_tooltip:
                 QToolTip.showText(self._global(p), tip, self.player)
                 self._change_tooltip = tip

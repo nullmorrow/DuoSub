@@ -496,7 +496,8 @@ def split_joint_groups(doc: Document, mode: str = "first") -> int:
         origin = dict(g.origin or {})
         made = []
         for i in range(len(cn) - 1, 0, -1):          # from the end: earlier cut positions stay valid
-            made.append(editor.split(g.id, jp_at=cuts[i - 1] if cuts else None, cn_member_index=i))
+            with editor.writing(by="tool", tool="合并自动拆分"):
+                made.append(editor.split(g.id, jp_at=cuts[i - 1] if cuts else None, cn_member_index=i))
         if not cuts:                                  # the original stays with the first line only
             jp[0].start, jp[0].end = cn[0].start, cn[0].end
         doubts = list(dict.fromkeys([*origin.get("doubts", []), "joint_split", "close_boundary"]))

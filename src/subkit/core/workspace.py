@@ -11,6 +11,7 @@ import json
 import re
 import shutil
 import time
+from copy import copy, deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional
@@ -23,6 +24,7 @@ from ..model.serialize import load_document, read_json, save_document, write_jso
 from ..model.source import Source
 from ..model.validate import Report, validate
 from .importer import import_source, verify_copy
+from .text_history import TextHistory
 
 if TYPE_CHECKING:
     from .export import ExportReport
@@ -398,6 +400,17 @@ class Episode:
     document: Optional[Document] = None
     times_changed: bool = False
     recovered: bool = False
+    _text_history: TextHistory | None = field(default=None, init=False, repr=False, compare=False)
+
+    def __deepcopy__(self, memo: dict) -> "Episode":
+        # Worker snapshots must not copy the recorder's live editor and Qt listeners.
+        snapshot = copy(self)
+        memo[id(self)] = snapshot
+        snapshot._text_history = None
+        for name, value in vars(self).items():
+            if name != "_text_history":
+                setattr(snapshot, name, deepcopy(value, memo))
+        return snapshot
 
     @classmethod
     def create(cls, project: Project, path: Path, eid: str, season: str, number: int) -> "Episode":
@@ -645,6 +658,21 @@ class Episode:
         return out
 
     # ------------------------------------------------------------ document
+    @property
+    def text_history(self) -> TextHistory:
+        if self._text_history is None:
+            if self.document is None:
+                raise ValueError("这一集还没有工作文档")
+            history = TextHistory(self.dir, self.id)
+            history.load(self.document)
+            self._text_history = history
+        return self._text_history
+
+    def reset_text_history(self) -> None:
+        history, self._text_history = self._text_history, None
+        if history is not None:
+            history.detach()
+
     def merge(self, *, settings: Optional[dict] = None, log: Callable[[str], None] = lambda s: None,
               sim_factory=None, cancel_check=lambda: None, persist: bool = True,
               progress: Callable[[str], None] = lambda s: None) -> Document:
@@ -673,8 +701,10 @@ class Episode:
                 if get_language(m.lang).annotation_system == "pinyin":
                     annotate_pinyin(res.document, m, episode_rules(res.document, self.project.pinyin_words(m.lang)))
         cancel_check()
-        if persist and self.document is not None:
-            self.backup("before-merge")
+        if self.document is not None:
+            if persist:
+                self.backup("before-merge")
+            self.text_history.note_remerge(res.document)
         self.document = res.document
         self.document.extra["coordinate_playres"] = list(self.effective_playres())
         self.data["merge"] = {"settings": s, "aligner": "subkit-align-v2", "ran_at": now(), "log": res.log,
@@ -705,22 +735,39 @@ class Episode:
 
         return document_from_json(data), stamp
 
+    def accept_autosave(self, document: Document) -> None:
+        # Read both history files before replacing the saved in-memory document.
+        history = TextHistory(self.dir, self.id)
+        history.load(document, baseline_doc=self.document)
+        history.add_pending(TextHistory.load_autosave(self.dir / "journal"))
+        history.reconcile(document)
+        self.document = document
+        self.reset_text_history()
+        self._text_history = history
+        self.recovered = True
+
     def discard_autosave(self, stamp: float) -> Path:
         """Archive a declined recovery; keep the original bytes and avoid name collisions."""
         path = self.dir / "journal" / "autosave.json"
-        name = "autosave-discarded-" + time.strftime("%Y%m%d-%H%M%S", time.localtime(stamp))
-        destination = path.with_name(name + ".json")
-        suffix = 1
-        while destination.exists():
-            destination = path.with_name(f"{name}-{suffix}.json")
+        when = time.strftime("%Y%m%d-%H%M%S", time.localtime(stamp))
+        suffix = 0
+        while True:
+            archive_stamp = f"{when}-{suffix}" if suffix else when
+            destination = path.with_name(f"autosave-discarded-{archive_stamp}.json")
+            history_destination = path.with_name(f"history-autosave-discarded-{archive_stamp}.jsonl")
+            if not destination.exists() and not history_destination.exists():
+                break
             suffix += 1
         path.rename(destination)
+        TextHistory.discard_autosave(path.parent, archive_stamp)
         return destination
 
     def save(self, *, record_coordinates: bool = True) -> None:
         if self.document is not None:
             if record_coordinates and "coordinate_playres" not in self.document.extra:
                 self.document.extra["coordinate_playres"] = list(self.effective_playres())
+            if self._text_history is not None and self._text_history.has_unflushed:
+                self._text_history.flush()
             save_document(self.document, self.dir / DOCUMENT_FILE)
             self.times_changed = False
             self.recovered = False

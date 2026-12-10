@@ -43,7 +43,7 @@ def target_signature(doc, gid: str, video: Path, audio_track, languages) -> dict
 
 
 def adopt(editor, gid: str, candidate: Candidate, text: str, start: int, end: int,
-          result: ListeningResult, *, languages=None, styles=None) -> str:
+          result: ListeningResult, *, languages=None, styles=None, approved_by: str | None = None) -> str:
     """One undo transaction; retain all existing translation, sign and provenance data."""
     from .editor_text import editing_runs
     from .merge import MergeSettings
@@ -85,4 +85,7 @@ def adopt(editor, gid: str, candidate: Candidate, text: str, start: int, end: in
         editor.doc.structure_changed()
         return member.id
 
-    return editor.history.run("采用 AI听译原文", apply)
+    if candidate.kind == "manual":  # The dialog can submit typed text without a candidate.
+        return editor.history.run("采用 AI听译原文", apply)
+    with editor.writing(by="tool", tool="AI听译", approved_by=approved_by):
+        return editor.history.run("采用 AI听译原文", apply)

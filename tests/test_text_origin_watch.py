@@ -17,11 +17,14 @@ from subkit_app.watch import OV_CHANGE_MARKS, OV_PAUSE_BORDER, OV_SELECT, ass_rg
 
 class TextOriginWatch(unittest.TestCase):
     setUpClass = fixtures.TextOriginUI.__dict__["setUpClass"]
-    setUp = fixtures.TextOriginUI.setUp
     dispose = fixtures.TextOriginUI.dispose
     session = fixtures.TextOriginUI.session
     member = fixtures.TextOriginUI.member
     original_only_group = fixtures.TextOriginUI.original_only_group
+
+    def setUp(self):
+        fixtures.TextOriginUI.setUp(self)
+        self.session.episode.text_history.detach()  # Exercise the phase-one overlay without a recorder.
 
     def prepare_video(self, *, edit=True):
         w = self.window
@@ -60,7 +63,7 @@ class TextOriginWatch(unittest.TestCase):
         marks, color, step = options.actions()[-3:]
         self.assertEqual((marks.text(), color.text(), step.text()), ("改动记号", "改动框颜色…", "←／→ 只走改过的行"))
         styles = marks.menu().actions()
-        self.assertEqual([a.text() for a in styles], ["不显示", "选中时小标", "角上小圆点", "绿色方框"])
+        self.assertEqual([a.text() for a in styles], ["不显示", "小标", "角上小圆点", "绿色方框"])
         for a in (marks, color, step, *styles):
             self.assertEqual(a.property("help_anchor"), "text-changes")
         return styles, color
@@ -81,37 +84,51 @@ class TextOriginWatch(unittest.TestCase):
             self.assertEqual(self.mark_calls(), [])
             self.assertEqual(self.watch._change_badges, [])
 
-    def test_badges_show_per_member_only_for_selected_paused_group(self):
+    def test_badges_mark_every_changed_line_on_screen_playing_or_paused(self):
         self.prepare_video()
         w = self.window
-        w.act_watch2.trigger()                 # F10
-        self.watch.set_selected(self.cn.group)
-        background, text = self.mark_calls()[-1].splitlines()
-        self.assertIn(r"\1c&H4EA42D&", background)
-        self.assertIn(" b ", background)
+        w.act_watch2.trigger()                 # F10, paused, nothing selected
+        self.watch.set_selected(None)
+        background, text, new_background, new_text = self.mark_calls()[-1].splitlines()
+        for bg in (background, new_background):
+            self.assertIn(r"\1c&H4EA42D&", bg)
+            self.assertIn(" b ", bg)
         self.assertIn(r"\fs24", text)
         self.assertIn(r"\1c&HFFFFFF&", text)
         self.assertTrue(text.endswith("}改"))
-        ((badge, tip),) = self.watch._change_badges
-        self.assertGreater(badge.x0, 998)
-        self.assertEqual(tip, "原字幕：你好啊")
-        w.act_watch.trigger()                  # switch to F11
-        self.watch.set_selected(self.other.id)
-        self.assertTrue(self.mark_calls()[-1].splitlines()[-1].endswith("}新"))
-        self.assertEqual([tip for _rect, tip in self.watch._change_badges], ["新增的行（原字幕里没有）"])
-        before = len(self.mark_calls())
+        self.assertTrue(new_text.endswith("}新"))
+        new_id = self.session.doc.members_of(self.other, lane="translation")[0].id
+        changed, added = self.watch._change_badges
+        self.assertEqual((changed.member_id, added.member_id), (self.cn.id, new_id))
+        self.assertGreater(changed.rect.x0, 998)
+        self.assertEqual([changed.tip, added.tip], ["原字幕：你好啊", "新增的行（原字幕里没有）"])
+        payload, published = self.mark_calls()[-1], len(self.mark_calls())
+
+        # Selecting a group, switching to F11 and playing change nothing: the badges follow the lines on screen.
+        self.watch.set_selected(self.cn.group)
+        w.act_watch.trigger()
         self.player.paused = False
         self.player.pauseChanged.emit(False)
-        self.assertEqual(len(self.mark_calls()), before)
-        self.assertGreaterEqual(self.cleared(), 1)
+        self.watch.on_time(self.player.time)
+        self.assertEqual(len(self.mark_calls()), published)
+        self.assertEqual([b.member_id for b in self.watch._change_badges], [self.cn.id, new_id])
+        self.player.time = 6.0                 # the changed line ends here; the new line stays
+        self.watch.on_time(self.player.time)
+        self.assertEqual([b.member_id for b in self.watch._change_badges], [new_id])
+        self.assertEqual(self.mark_calls()[-1].splitlines(), payload.splitlines()[2:])
+        cleared = self.cleared()
+        self.player.time = 8.0                 # no changed line on screen
+        self.watch.on_time(self.player.time)
         self.assertEqual(self.watch._change_badges, [])
+        self.assertEqual(self.cleared(), cleared + 1)
 
     def test_badge_flips_hovers_and_consumes_mouse_clicks(self):
         self.prepare_video()
         self.window.act_watch2.trigger()
         self.watch.geo[0] = LineGeom(0, self.cn.id, self.cn.group, "base", 0, Rect(1740, 904, 1910, 945))
         self.watch.set_selected(self.cn.group)
-        ((badge, tip),) = self.watch._change_badges
+        mark = next(b for b in self.watch._change_badges if b.member_id == self.cn.id)
+        badge, tip = mark.rect, mark.tip
         self.assertLess(badge.x1, 1740)
         p = QPointF(badge.cx, badge.cy)
         left = Qt.MouseButton.LeftButton
@@ -148,6 +165,7 @@ class TextOriginWatch(unittest.TestCase):
         w.act_watch.trigger()
         styles, _ = self.menu(w)
         with patch.object(self.watch, "request_geometry") as request:
+            before = len(self.mark_calls())       # the default badges already draw while playing
             styles[2].trigger()
             first = self.mark_calls()[-1].splitlines()
             self.assertEqual(len(first), 2)         # changed translation and new translation
@@ -156,13 +174,13 @@ class TextOriginWatch(unittest.TestCase):
             self.assertIn("m 296.0 150.0 b ", first[1])
             self.watch.on_time(self.player.time)
             self.watch.redraw()
-            self.assertEqual(len(self.mark_calls()), 1)
+            self.assertEqual(len(self.mark_calls()), before + 1)
             styles[3].trigger()
             mapper = self.watch._mapper()
             expected = [quad_event([mapper.to_osd(*p) for p in q], color=ass_rgb("#2DA44E"))
                         for q in (*self.quads, self.watch.geo[3].quad)]
             self.assertEqual(self.mark_calls()[-1].splitlines(), expected)
-            self.assertEqual(len(self.mark_calls()), 2)
+            self.assertEqual(len(self.mark_calls()), before + 2)
             self.player.time = 6.0                # the old line ends at this exact position
             self.watch.on_time(self.player.time)
             self.assertEqual(self.mark_calls()[-1].splitlines(), expected[-1:])
@@ -212,7 +230,7 @@ class TextOriginWatch(unittest.TestCase):
         w = self.window
         styles, color = self.menu(w)
         self.assertEqual([a.isChecked() for a in styles], [False, True, False, False])
-        rejection = "这个颜色和字幕外框、拖动预览或画面边框的颜色相同，请换一个。"
+        rejection = "这个颜色和字幕外框、拖动预览、画面边框或手改／来源不详记号的颜色相同，请换一个。"
         with patch("PySide6.QtWidgets.QColorDialog.getColor", return_value=QColor("#ffd700")):
             color.trigger()
         self.assertEqual(w.statusBar().currentMessage(), rejection)
@@ -250,6 +268,15 @@ class TextOriginWatch(unittest.TestCase):
         self.addCleanup(other.close)
         self.assertEqual([a.isChecked() for a in self.menu(other)[0]], [False, False, False, True])
         self.assertEqual(other.watch.change_mark_color, ass_rgb("#196C39"))
+
+        restored.setValue("watch/change_marks", "selected")      # what 0.34.7 stored for the badge style
+        restored.sync()
+        with patch("subkit_app.mainwindow.QSettings", return_value=restored):
+            old = fixtures.ui.mw.MainWindow()
+        self.addCleanup(old.deleteLater)
+        self.addCleanup(old.close)
+        self.assertEqual(old.watch.change_marks, "badge")
+        self.assertEqual([a.isChecked() for a in self.menu(old)[0]], [False, True, False, False])
 
 
     def step_action(self):

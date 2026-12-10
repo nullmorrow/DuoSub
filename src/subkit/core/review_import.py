@@ -20,6 +20,7 @@ from .replacements import replace_ass_text
 from .ops import Editor, Transaction
 from .readings import anchor_positions, pieces_of, visible_map
 from .review import RESPONSE_FORMAT
+from .text_history import manual_overwrite_warning, text_stamp
 
 KINDS = frozenset(("reading", "text", "pairing", "speaker", "persona", "other"))
 DECISIONS = frozenset(("accepted", "rejected", "handled"))
@@ -331,7 +332,8 @@ def _apply_reading(editor: Editor, suggestion: Suggestion, new: str) -> bool:
     return True
 
 
-def apply(editor: Editor, suggestion: Suggestion, *, new_override: Optional[str] = None) -> bool:
+def apply(editor: Editor, suggestion: Suggestion, *, new_override: Optional[str] = None,
+          approved_by: str | None = None) -> bool:
     """Explicit acceptance only; stale, ambiguous and informational suggestions never edit."""
     if suggestion.item.kind not in ("reading", "text") or not _valid(editor, suggestion):
         return False
@@ -341,6 +343,16 @@ def apply(editor: Editor, suggestion: Suggestion, *, new_override: Optional[str]
         def accept(tx):
             return _apply_reading(_transaction_editor(editor, tx), suggestion, new)
         return editor.history.run("采用读音意见", accept)
+    replacement = _text_replacement(editor, suggestion, new)
+    if replacement is None:
+        return False
+    text, span = replacement
+    with editor.writing(by="tool", tool="审议包导入", approved_by=approved_by):
+        return editor.replace_text(loc.member, text, span=span)
+
+
+def _text_replacement(editor: Editor, suggestion: Suggestion, new: str) -> tuple[str, tuple[int, int]] | None:
+    loc = suggestion.location
     m = editor.doc.members[loc.member]
     rules = suggestion.display_rules
     if rules.converted_for(m):
@@ -370,8 +382,22 @@ def apply(editor: Editor, suggestion: Suggestion, *, new_override: Optional[str]
     # Keep line separators inside a multi-line target; callers must choose each line separately.
     if any(tok.kind in ("break", "drawing") and tok.start >= vt.chars[loc.a].raw_start and
            tok.end <= last.raw_end for tok in vt.tokens):
-        return False
-    return editor.replace_text(m.id, plain[:a] + new + plain[b:], span=(a, b))
+        return None
+    return plain[:a] + new + plain[b:], (a, b)
+
+
+def text_overwrite_warning(editor: Editor, suggestion: Suggestion) -> str:
+    """Describe the manual text the proposed replacement would overwrite."""
+    loc, item = suggestion.location, suggestion.item
+    if item.kind != "text" or loc is None or not loc.exact or suggestion.current == item.new:
+        return ""
+    stamp = text_stamp(editor.doc.members.get(loc.member))
+    if stamp.get("by") != "manual":
+        return ""
+    replacement = _text_replacement(editor, suggestion, item.new)
+    if replacement is None or replacement[0] == editor.visible_text(loc.member):
+        return ""
+    return manual_overwrite_warning(stamp, editor.history.recorder)
 
 
 def accept_all_readings(editor: Editor, suggestions) -> int:

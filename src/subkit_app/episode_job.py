@@ -99,12 +99,15 @@ class EpisodeJob(QRunnable):
                 previous = ep.document
                 confirmed = previous is not None and any(g.state == "confirmed" for g in previous.groups)
                 if confirmed:
+                    history = ep.text_history
                     ep.document = None
                 if self.settings.get("semantic"):
                     self.signals.progress.emit("正在用语义模型对齐（第一次较慢）…")
                     self.check()
                     factory = self.semantic_factory(ep.project, cancel_check=self.check)
                 ep.merge(settings=self.settings, sim_factory=factory, cancel_check=self.check, persist=False)
+                if confirmed:
+                    history.note_remerge(ep.document)
                 self.signals.progress.emit("正在保存…")
                 with self._commit_lock:
                     self.check()

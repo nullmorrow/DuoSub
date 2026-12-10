@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from PySide6.QtCore import QAbstractTableModel, QItemSelectionModel, QModelIndex, QSortFilterProxyModel, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont
@@ -10,16 +10,39 @@ from PySide6.QtWidgets import QAbstractItemView, QHeaderView, QMenu, QStyledItem
 
 from subkit.ass.text import plain_text
 from subkit.languages import lane_label
-from subkit.model.document import Document, Group
+from subkit.model.document import Document, Group, Member
 from subkit.core.people import needs_speaker
 from subkit.core.merge import dialogue_lanes
+from subkit.core.text_history import BEFORE_HISTORY_LABEL, TextHistory, history_writer
 from subkit.core.text_origin import CHANGED, NEW, TextOrigins, normalized
+
+if TYPE_CHECKING:
+    from ..session import TextMarks
 
 COLS = ["", "#", "开始", "结束", "翻译", "原声", "标签", "说话人"]
 C_STATE, C_NUM, C_START, C_END, C_CN, C_JP, C_TAGS, C_SPEAKER = range(8)
 ORIGIN_ROLE = Qt.ItemDataRole.UserRole + 1
 ORIGIN_MARK_COLOR = "#7A9CC6"
+MANUAL_MARK_COLOR = "#D9822B"
+UNKNOWN_MARK_COLOR = "#9AA0A6"
 CHANGED_ONLY = "只看改过的行"
+MANUAL_ONLY = "只看手改的行"
+OVERWRITTEN_ONLY = "只看手改被覆盖的行"
+BATCH_ONLY = "只看某一批改的…"
+_HISTORY_FILTERS = (MANUAL_ONLY, OVERWRITTEN_ONLY, BATCH_ONLY)
+_MANUAL_MARK_PRIORITY = {"manual_overwritten": 2, "manual": 1}
+
+
+def mark_writer(member: Member, history: TextHistory, state: str | None) -> str:
+    """The writer wording shared by the list and video change marks."""
+    if state == "tool":
+        return history_writer(history.explaining_record(member) or {})
+    return {
+        "manual": "手改",
+        "manual_overwritten": "手改被覆盖",
+        "restore": "还原",
+        "before_history": BEFORE_HISTORY_LABEL,
+    }.get(state, "来源不详")
 
 
 def fmt_time(ms: int) -> str:
@@ -83,13 +106,17 @@ def group_badges(doc: Document, g: Group, counts: Optional[dict[str, int]] = Non
 
 class GroupTableModel(QAbstractTableModel):
     def __init__(self, doc: Document, parent=None, *, languages=None, character_book=None,
-                 origins: Optional[TextOrigins] = None) -> None:
+                 origins: Optional[TextOrigins] = None, history: Optional[TextHistory] = None,
+                 marks: TextMarks | None = None) -> None:
         super().__init__(parent)
         self.doc = doc
         self.languages = dict(languages or {})
         self.character_book = character_book
         self.origins = origins
-        self.show_origin_marks = True
+        self.marks = marks if marks is not None else origins
+        self.text_history = history
+        self.list_marks_mode = "all"
+        self._had_history_file = bool(history and history.has_history_file)
         self._cache: dict[str, tuple] = {}
 
     def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:  # noqa: N802
@@ -132,11 +159,9 @@ class GroupTableModel(QAbstractTableModel):
         g = self.doc.groups[index.row()]
         c = index.column()
         if role == ORIGIN_ROLE:
-            if self.origins is None or not self.show_origin_marks or c not in (C_CN, C_JP):
+            if self.list_marks_mode == "off" or c not in (C_CN, C_JP):
                 return None
-            lane = "translation" if c == C_CN else "original"
-            statuses = {self.origins.status(m.id) for m in self.doc.members_of(g, lane=lane)}
-            return CHANGED if CHANGED in statuses else NEW if NEW in statuses else None
+            return self._lane_origin_mark(g, "translation" if c == C_CN else "original")
         s, e, cn, jp, badges = self._row(g)
         if role == Qt.ItemDataRole.DisplayRole:
             if c == C_STATE:
@@ -201,22 +226,57 @@ class GroupTableModel(QAbstractTableModel):
             return g.id
         return None
 
+    def tracked_members(self, group: Group, lane: str | None = None):
+        if self.marks is not None:
+            for member in self.doc.members_of(group, lane=lane):
+                status = self.marks.status(member.id)
+                if status in (CHANGED, NEW):
+                    yield member, status
+
+    def _lane_origin_mark(self, group: Group, lane: str) -> tuple[str, str | None] | None:
+        best, best_priority = None, (-1, False)
+        for member, status in self.tracked_members(group, lane):
+            state = self.text_history.mark_state(member) if self.text_history is not None else None
+            manual = _MANUAL_MARK_PRIORITY.get(state, 0)
+            if self.list_marks_mode == "manual" and not manual:
+                continue
+            # A cell shares one bar across its lines. Surface unresolved overwrites first.
+            priority = (manual, status == CHANGED)
+            if priority > best_priority:
+                best, best_priority = (status, state), priority
+        return best
+
     def _origin_tooltip_lines(self, group: Group) -> list[str]:
         if self.origins is None:
             return []
         lines = []
+        history = self.text_history
+        show_history = history is not None and history.has_records
         for member in self.doc.members_of(group):
             origin = self.origins.get(member.id)
             if origin is None or origin.status not in (CHANGED, NEW):
                 continue
             label = lane_label(member.lane, self.languages)
             if origin.status == CHANGED:
-                lines.append(f"原字幕的{label}：{normalized(origin.original)}")
+                line = f"原字幕的{label}：{normalized(origin.original)}"
             else:
-                lines.append(f"{label}：新增的行（原字幕里没有）")
+                line = f"{label}：新增的行（原字幕里没有）"
+            if show_history:
+                entries = history.version_list(member, self.doc, self.origins.sources, include_prehistory=True)
+                writer = mark_writer(member, history, history.mark_state(member))
+                line += f"（{writer} · 共 {len(entries)} 版）"
+            lines.append(line)
         return lines
 
     def refresh_groups(self, gids: set[str]) -> None:
+        has_history_file = bool(self.text_history and self.text_history.has_history_file)
+        if has_history_file != self._had_history_file:
+            # The first save can change the marks and filter membership of untouched rows.
+            self._had_history_file = has_history_file
+            self._cache.clear()
+            if self.doc.groups:
+                self.dataChanged.emit(self.index(0, 0), self.index(len(self.doc.groups) - 1, len(COLS) - 1))
+            return
         # Unchanged rows survive metadata revisions; changed rows are rebuilt below.
         for gid, (key, value) in list(self._cache.items()):
             if key[1] == self.doc.revision - 1:
@@ -229,19 +289,23 @@ class GroupTableModel(QAbstractTableModel):
 
     def reset(self) -> None:
         self.beginResetModel()
+        self._had_history_file = bool(self.text_history and self.text_history.has_history_file)
         self._cache.clear()
         self.endResetModel()
 
 
 class GroupFilter(QSortFilterProxyModel):
-    MODES = ("全部", "只看对白", "只看歌曲", "只有一种语言的对白", "需要处理", "只看已标记", "只看已隐藏", CHANGED_ONLY)
+    MODES = ("全部", "只看对白", "只看歌曲", "只有一种语言的对白", "需要处理", "只看已标记", "只看已隐藏",
+             CHANGED_ONLY, *_HISTORY_FILTERS)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.mode = "全部"
+        self.batch_id: str | None = None
 
-    def set_mode(self, mode: str) -> None:
+    def set_mode(self, mode: str, *, batch_id: str | None = None) -> None:
         self.mode = mode
+        self.batch_id = batch_id
         self.invalidateFilter()
 
     def filterAcceptsRow(self, row: int, parent: QModelIndex) -> bool:  # noqa: N802
@@ -252,7 +316,16 @@ class GroupFilter(QSortFilterProxyModel):
         if g is None:
             return False
         if self.mode == CHANGED_ONLY:
-            return m.origins is not None and m.origins.group_status(g.id) is not None
+            return m.marks is not None and m.marks.group_status(g.id) is not None
+        if self.mode in _HISTORY_FILTERS:
+            history = m.text_history
+            if history is None or not history.has_history_file:
+                return False
+            if self.mode == BATCH_ONLY:
+                return self.batch_id is not None and any(
+                    history.batch_of(member) == self.batch_id for member, _ in m.tracked_members(g))
+            state = "manual" if self.mode == MANUAL_ONLY else "manual_overwritten"
+            return any(history.mark_state(member) == state for member, _ in m.tracked_members(g))
         if self.mode == "只看已标记":
             return "marked" in g.flags
         if self.mode == "只看已隐藏":
@@ -293,22 +366,39 @@ def sign_conversion_reason(kinds: set[str]) -> str:
 
 
 class _OriginMarkDelegate(QStyledItemDelegate):
+    @staticmethod
+    def mark_style(index: QModelIndex) -> tuple[str, str] | None:
+        mark = index.data(ORIGIN_ROLE)
+        if mark is None:
+            return None
+        status, state = mark
+        if state in ("unknown", "before_history"):
+            return UNKNOWN_MARK_COLOR, "hollow"
+        color = MANUAL_MARK_COLOR if state in _MANUAL_MARK_PRIORITY else ORIGIN_MARK_COLOR
+        return color, "dashed" if status == NEW or state == "manual_overwritten" else "solid"
+
     def paint(self, painter, option, index) -> None:
         super().paint(painter, option, index)
-        status = index.data(ORIGIN_ROLE)
-        if status is None:
+        mark = self.mark_style(index)
+        if mark is None:
             return
+        color_name, style = mark
         rect = option.rect
         top, stop = rect.top() + 2, rect.top() + rect.height() - 2
-        if stop <= top:
+        left, width = rect.left(), min(3, rect.width())
+        if stop <= top or width <= 0:
             return
-        color = QColor(ORIGIN_MARK_COLOR)
-        width = min(3, rect.width())
-        if status == CHANGED:
-            painter.fillRect(rect.left(), top, width, stop - top, color)
-        else:
+        color = QColor(color_name)
+        if style == "hollow":
+            painter.fillRect(left, top, 1, stop - top, color)
+            painter.fillRect(left + width - 1, top, 1, stop - top, color)
+            painter.fillRect(left, top, width, 1, color)
+            painter.fillRect(left, stop - 1, width, 1, color)
+        elif style == "dashed":
             for y in range(top, stop, 6):
-                painter.fillRect(rect.left(), y, width, min(3, stop - y), color)
+                painter.fillRect(left, y, width, min(3, stop - y), color)
+        else:
+            painter.fillRect(left, top, width, stop - top, color)
 
 
 class GroupTable(QTableView):

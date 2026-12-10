@@ -85,7 +85,7 @@ mark { background: var(--mark); color: inherit; }
 <div class="layout">
 <nav>
   <div class="brand">双语字幕工坊</div>
-  <div class="ver">DuoSub · 使用说明 · 对应版本 0.34.7</div>
+  <div class="ver">DuoSub · 使用说明 · 对应版本 0.34.8</div>
   <input id="q" type="search" placeholder="搜索功能、按键…（例如：读音、K、F10）" autocomplete="off">
   <ol id="toc">
     <li><a href="#start">快速开始</a></li>
@@ -97,7 +97,7 @@ mark { background: var(--mark); color: inherit; }
     <li><a href="#review">审片与配对</a></li>
     <li><a class="sub" href="#ai-transcribe">AI听译（补日语原文）</a></li>
     <li><a href="#hide-mark">隐藏、标记与复查清单</a></li>
-    <li><a href="#text-changes">改动记号（哪些行改过）</a></li>
+    <li><a href="#text-changes">改动记号与修改历史</a></li>
     <li><a href="#timing">打轴（波形）</a></li>
     <li><a href="#unify-times">统一两种语言的时间</a></li>
 <li><a href="#autotime">自动调轴</a></li>
@@ -374,23 +374,73 @@ mark { background: var(--mark); color: inherit; }
 </section>
 
 <section id="text-changes">
-<h2>改动记号（哪些行改过）</h2>
+<h2>改动记号与修改历史</h2>
 <p>DuoSub 记得每个字来自原字幕还是后来打进去的。一行的文字和原字幕不一样时，这一行算「改过」；原字幕里没有、后来补出来的行算「新增」。只看对白和画面字的文字，歌曲不标记。时间、位置、样式、说话人和读音的改动不算；标点方案、中文简繁显示和替换规则这些<a href="#display-rules">显示规则</a>也不算。整行隐藏的组用「只看已隐藏」筛选（见<a href="#hide-mark">隐藏与标记</a>）。</p>
+<p>DuoSub 还记下每次改字是谁写的、改成了什么，这就是<b>修改历史</b>。有了它，列表和画面上的记号能分出手改和工具改的，原文面板能列出一行的各个版本并退回到其中一版，工具要盖掉你手改的字时也会提醒。</p>
 <ul>
   <li><b>怎样算改过</b>：比较时去掉 ASS 标签，换行当作空格，连续的空格当作一个，全角和半角的同一个字符算相同。增删标点、增删一个空格都算改过。删掉一个字又打回同一个字、拆句或合并后措辞没变、把一个短句挪到相邻的组，都不算改过。隐藏一行里的一部分算改过；合并时自动隐藏的语气词不算。复制出来的组和它来源的整句原字幕比较，只复制了半句的也算改过。</li>
-  <li><b>列表</b>：改过的那一轨，文字格左边有一条细竖线；新增的行是虚线。筛选选「只看改过的行」，只列出有改过或新增行的组。鼠标停在文字上，提示里每个改过的行多一行「原字幕的翻译：…」或「原字幕的原声：…」。<span class="menu">视图 → 改动记号 → 列表 → 不显示</span> 去掉竖线，筛选和提示照常；「全部改过的行」是默认。</li>
-  <li><b>组编辑区</b>：改过的那一行，输入框下方有一行灰字「原字幕：…」，太长时省略，鼠标停上去看全文；单击打开<a href="#review">原文</a>面板。新增的行显示「新增的行（原字幕里没有）」。没改过的行不显示这一行。</li>
-  <li><b>原文面板</b>：当前组有改过或新增的行时，最上面逐行对照「现在」和「原字幕」：打进去的字加绿色下划线，删掉的字是红色删除线，隐藏的字是橙色下划线。</li>
-  <li><b>观剧模式</b>：<span class="menu">视图 → 观剧模式选项 → 改动记号</span> 选一种样式，只标改过或新增的那一行（一组里只改了译文，就只标译文）：
+  <li><b>谁写的</b>：每次改字都记下写入方。
+    <ul>
+      <li>「手改」：在 DuoSub 里打字、粘贴、删字、拆句合并等编辑，以及撤销、重做和<a href="#text-history-revert">退回</a>。在平板上改的记作「手改（平板）」。</li>
+      <li>「工具」：<a href="#changeset">变更单</a>（界面逐条批准和命令行 <code>apply</code>）、导回审议意见、AI听译、重复段落、合并时自动拆分、批量隐藏重叠歌词和语气词写进去的字，记下工具名；变更单写了作者和批次时一起记下。</li>
+      <li>「还原」：<a href="#backups">从备份还原</a>。</li>
+      <li>「来源不详」：开始记录修改历史之前就已经改过的行，显示「来源不详（开始留痕之前）」；历史文件对不上现在文字的行也算来源不详。</li>
+    </ul>
+    撤销一步后，这一行回到上一版的写入方：撤销你的手改后又回到变更单写的字，这一行仍算工具写的。</li>
+  <li><b>列表</b>：改过的那一轨，文字格左边有一条竖线，颜色表示现在的字是谁写的：
+    <table>
+      <thead><tr><th>竖线</th><th>意思</th></tr></thead>
+      <tbody>
+        <tr><td>琥珀色实线</td><td>手改</td></tr>
+        <tr><td>琥珀色虚线</td><td>你手改的字被工具盖掉了，还没处理（见<a href="#text-history-overwrite">工具盖掉手改</a>）</td></tr>
+        <tr><td>蓝灰色实线</td><td>工具或还原写的</td></tr>
+        <tr><td>灰色空心</td><td>来源不详，或开始留痕之前就改过</td></tr>
+      </tbody>
+    </table>
+    新增的行画成同色的虚线，空心的仍是空心。一格里有几行改过时，优先显示被盖掉的手改，其次是手改。这一集还没有修改历史时（打开后还没改过字），仍画蓝灰色竖线，新增的行是虚线。鼠标停在文字上，提示里每个改过的行多一行「原字幕的翻译：…」或「原字幕的原声：…」；有修改历史时后面加上写入方和版本数，如「（手改 · 共 3 版）」。<span class="menu">视图 → 改动记号 → 列表</span> 可选「全部改过的行」（默认）、「只标手改」（只画手改和被盖掉的手改）或「不显示」，筛选和提示照常。</li>
+  <li><b>筛选</b>：
+    <ul>
+      <li>「只看改过的行」：有改过或新增行的组。</li>
+      <li>「只看手改的行」：现在的字是你手改的组。</li>
+      <li>「只看手改被覆盖的行」：手改的字被工具盖掉、还没处理的组。</li>
+      <li>「只看某一批改的…」：先在弹出的窗口里选一批（比如一份变更单；按时间从新到旧，写着批次名、作者或写入方和时间），只列出现在的字是这一批写的组，筛选框随后显示「只看「批次名」改的行」。这一集还没有按批写入的修改时提示「这一集还没有按批写入的修改」。</li>
+    </ul></li>
+  <li id="text-history-baseline"><b>对比基准</b>：<span class="menu">视图 → 改动记号 → 对比基准</span> 默认是「原字幕」。选「某一批之前…」并选一批后，列表竖线、上面四种筛选、观剧模式的记号和「←／→ 只走改过的行」都改成和这一批写入之前的文字比较：只标出从这一批开始又改过的行，这之后补出来的行算新增。适合看一份变更单写入后又改了哪些。状态栏显示「对比基准：「批次名」之前」，菜单项显示「「批次名」之前…」，再选一次可换一批。悬停提示、组编辑区和原文面板仍对照原字幕。对比基准不保存，换集或关闭工程后回到「原字幕」。</li>
+  <li><b>组编辑区</b>：改过的那一行，输入框下方有一行灰字「原字幕：…」，太长时省略，鼠标停上去看全文；有修改历史时末尾加「共 n 版」。开始留痕之前就改过的行显示「改过 · 来源不详（开始留痕之前）　原字幕：…」。新增的行显示「新增的行（原字幕里没有）」。改过又改回原字幕的行显示「原字幕：…　共 n 版」。单击这一行打开<a href="#review">原文</a>面板。</li>
+  <li id="text-history-versions"><b>原文面板</b>：当前组有改过或新增的行时，最上面逐行对照「现在」和「原字幕」：打进去的字加绿色下划线，删掉的字是红色删除线，隐藏的字是橙色下划线。有修改历史时，接着列出这一行的版本「版本（共 n 版）」：
+    <ul>
+      <li>第 0 版是原字幕，之后每次改字一版，写着写入方、批次、理由和时间，再列出这一版的文字：比上一版加的字绿色下划线，删的字红色删除线。</li>
+      <li>撤销掉的版本是灰色，后面写「（已撤销）」。</li>
+      <li>拆句、合并、挪动分界和整集重新合并的地方各有一行灰色斜体说明：「在这里拆成两行」「和下一行合并」「从第 N 行移入」「整集重新合并之前」。</li>
+      <li>开始留痕之前就改过的行，第 1 版是「来源不详（开始留痕之前）」，记的是开始留痕时的文字。</li>
+      <li>改过又改回原字幕的行显示「现在与原字幕相同」和它的版本。</li>
+    </ul></li>
+  <li id="text-history-revert"><b>退回</b>：原文面板里不是当前文字的版本后面有「退回到这一版」，单击就把这一行换回那一版的文字（「来源不详（开始留痕之前）」那一版没有这个链接）。退回算一次手改，<kbd>Ctrl+Z</kbd> 可撤销。能找回原来的字时，退回后它们仍算原字幕的字：退回到第 0 版，这一行就不再标改过。原来的字已经用在别的行，或者这一版只记下了文字，就按文字退回，打回去的字算新打的，状态栏说明原因，如「原字已在第 3 行，按文字退回」。</li>
+  <li id="text-history-overwrite"><b>工具盖掉手改</b>：工具写的字要盖掉你手改的行时，照常写入，但会提醒：
+    <ul>
+      <li><a href="#changeset">导入变更单（逐条批准）</a>：这样的条目状态写「待确认 · 手改」，说明是「这一行现在是你手改的文字（12-10 18:01），写入会覆盖它」。批准照常写入，之后状态栏提示「N 行覆盖了你的手改（筛选：手改被覆盖）」。</li>
+      <li>导回审议意见：状态栏后面同样加上这句说明。</li>
+      <li>命令行 <code>apply</code>：见<a href="#cli">命令行</a>。</li>
+    </ul>
+    被盖掉的行在列表里是琥珀色虚线，F10 小标写「被覆盖」，可用筛选「只看手改被覆盖的行」逐个找。原文面板顶部写「手改被工具覆盖：」，后面两个链接：「退回到手改版」换回你手改的文字；「保留工具版本」接受工具的字，竖线变回蓝灰色。保留只在修改历史里记一笔，字幕不变，不进撤销。</li>
+  <li><b>观剧模式</b>：<span class="menu">视图 → 观剧模式选项 → 改动记号</span> 选一种样式，只标改过或新增的那一行（一组里只改了译文，就只标译文）。下面说的「改动框颜色」默认是绿色 #2DA44E，琥珀色是 #D9822B，灰色是 #9AA0A6。
     <ul>
       <li>「不显示」。</li>
-      <li>「选中时小标」（默认）：暂停并选中一组时，改过的那一行字幕右上角外侧出一个「改」字小标，新增的行是「新」；鼠标停上去看原字幕。点小标不会取消选中。播放时不画。</li>
-      <li>「角上小圆点」：画面上每一行改过或新增的字幕，左上角外侧一个小圆点。播放时也画。</li>
-      <li>「绿色方框」：画面上每一行改过或新增的字幕用方框罩住，旋转、倾斜过的字幕按实际轮廓画。播放时也画。</li>
+      <li>「小标」（默认）：画面上每一行改过或新增的字幕，右上角外侧一个小标，这一行在画面上就一直在，播放时也画，不用暂停或选中：工具或还原写的写「改」，用改动框颜色；手改写「手改」，被盖掉的手改写「被覆盖」，都是琥珀色；来源不详写「改」，灰色；新增的行写「新」。鼠标停上去看原字幕，有修改历史时多一行写入方和「共 n 版」。点小标不会选中或取消选中字幕。</li>
+      <li>「角上小圆点」：画面上每一行改过或新增的字幕，左上角外侧一个小圆点，颜色和小标一样；被盖掉的手改是琥珀色空心圆圈。播放时也画。</li>
+      <li>「绿色方框」：画面上每一行改过或新增的字幕用方框罩住，旋转、倾斜过的字幕按实际轮廓画。工具或还原写的用改动框颜色；手改用同色、两倍粗的框；被盖掉的手改是琥珀色虚线框；来源不详是灰色框。新增的行画虚线。播放时也画。</li>
     </ul>
-    <span class="menu">视图 → 观剧模式选项 → 改动框颜色…</span> 改颜色，默认绿色 #2DA44E；和字幕外框、拖动预览的金色或画面边框同色时不采用。记号是程序画在画面上的一层，不进导出的字幕，不挡点选和拖动；自由变换时不画，编辑模式的小视频不画。样式和颜色记在本机。</li>
-  <li><b>←／→ 只走改过的行</b>：勾选 <span class="menu">视图 → 观剧模式选项</span> 里的「←／→ 只走改过的行」（默认不勾）后，F10／F11 里的 <kbd>←</kbd>／<kbd>→</kbd> 只停在有改过或新增行的对白组和画面字组，跳过歌曲和没改的组；前后都没有时提示「后面没有改过的行」或「前面没有改过的行」，视频不动。<kbd>PgUp</kbd>／<kbd>PgDn</kbd>、逐段播放的空格和编辑模式的 <kbd>Ctrl+←</kbd>／<kbd>Ctrl+→</kbd> 不变。</li>
-  <li>记号随当前文字计算，撤销后马上跟着变。它不写进工程文件：打开一集只看不改，<code>document.json</code> 不变；导出的字幕也不变。</li>
+    这一集还没有修改历史时，三种样式都按原来的样子画：小标写「改」或「新」，颜色都用改动框颜色。<span class="menu">视图 → 观剧模式选项 → 改动框颜色…</span> 改颜色；和字幕外框、拖动预览的金色、画面边框，或者手改的琥珀色、来源不详的灰色相同时不采用。记号是程序画在画面上的一层，不进导出的字幕，不挡点选和拖动；自由变换时不画，编辑模式的小视频不画。样式和颜色记在本机。</li>
+  <li><b>←／→ 只走改过的行</b>：勾选 <span class="menu">视图 → 观剧模式选项</span> 里的「←／→ 只走改过的行」（默认不勾）后，F10／F11 里的 <kbd>←</kbd>／<kbd>→</kbd> 只停在有改过或新增行的对白组和画面字组，跳过歌曲和没改的组；按的是当前的<a href="#text-history-baseline">对比基准</a>。列表选了「只标手改」时，只停在有手改或被盖掉的手改的组。前后都没有时提示「后面没有改过的行」或「前面没有改过的行」，视频不动。<kbd>PgUp</kbd>／<kbd>PgDn</kbd>、逐段播放的空格和编辑模式的 <kbd>Ctrl+←</kbd>／<kbd>Ctrl+→</kbd> 不变。</li>
+  <li id="text-history-backfill"><b>回填（补出开始留痕之前的历史）</b>：0.34.8 之前改的字没有修改历史，显示「来源不详（开始留痕之前）」。<span class="menu">工具 → 修改历史 → 从备份和变更单回填…</span> 按这一集 <code>journal/backups</code> 里的备份和你指定文件夹里的变更单补出这段历史：
+    <ul>
+      <li>相邻两份备份之间改过的行各补一条。备份名是「变更单前-批次名」、而且这处改动和那份变更单里的一条一字不差时，记作工具「改动集」，带上作者、批次、理由和把握程度。</li>
+      <li>对不上的记作「来源不详」，写明「在「批次名」这一批前后，来源不详（可能是手改或其他工具）」。</li>
+      <li>最早的备份之前就改过的行补一条「最早的备份之前，来源不详」。</li>
+    </ul>
+    回填不会把任何改动算成手改，也不改字幕本身，导出不变。选「当前集」或「整季」，添加变更单所在的文件夹（按工程记在本机），先点「试跑」看每一批对上和对不上的条数，再点「写入」。再回填一次只补新的，不会重复。补出来的版本在原文面板里写作「回填 · 写入方」，排在开始留痕之后的版本前面；「只看某一批改的…」和对比基准也能选回填出来的变更单批次。命令行用 <code>history backfill</code>，见<a href="#cli">命令行</a>。</li>
+  <li id="text-history-file"><b>修改历史存在哪里</b>：每集一个 <code>episodes/集号/history.jsonl</code>，按 <kbd>Ctrl+S</kbd> 保存时一起写入，只往后加，不改旧记录。改过的行在 <code>document.json</code> 里多一个来源标记 <code>text_src</code>。导出、检查和成品清单都不读这两样，导出的字幕不变。打开一集只看不改，不会生成这个文件。撤销只在内存里，修改历史不靠它，关掉 DuoSub 后仍在。DuoSub 没正常关闭时，没保存的修改历史和<a href="#save">自动保存</a>一起恢复或丢弃（存在 <code>journal/history-autosave.jsonl</code>）。命令行可用 <code>query</code> 看一行的写入方和版本数，用 <code>history</code> 列出各个版本，见<a href="#cli">命令行</a>。</li>
+  <li>记号随当前文字计算，撤销后马上跟着变。</li>
 </ul>
 </section>
 
@@ -1211,6 +1261,7 @@ mark { background: var(--mark); color: inherit; }
 <p>打开要检查的一集，选<span class="menu">文件 → 导入变更单（逐条批准）…</span>，再选变更单 JSON。表格按变更编号分组，每个字段各占一行。对照「期望现状」「现在」和「改成」，双击任意字段跳到对应字幕组。「理由」也会显示变更单提供的把握程度。其他集的条目可换到对应的集后再导入。</p>
 <p>选中一条的任意字段，点「批准」或「驳回」。同时选中多条时两个按钮都会停用。「已过时」显示为灰色，表示至少一个字段与期望现状不符，或变更无法应用。批准之后会重新核对其余条目。</p>
 <p>有前置条目时，状态会显示「先批准 甲、乙」，可驳回本条，等前置条目全部批准后才核对「期望现状」。若前置条目已驳回，则显示「已驳回 甲，无法批准」。甲、乙是本单里的变更编号。</p>
+<p>要改的文字现在是你手改的，状态显示「待确认 · 手改」，说明写「这一行现在是你手改的文字（时间），写入会覆盖它」。这只是提醒，照样可以批准；批准后状态栏提示「N 行覆盖了你的手改（筛选：手改被覆盖）」，处理办法见<a href="#text-history-overwrite">工具盖掉手改</a>。批准写入的字在<a href="#text-changes">修改历史</a>里记作工具「改动集」，带上变更单的作者、批次、理由和把握程度；同一份变更单逐条批准的条目算同一批。</p>
 <p>打开这个窗口后的第一次批准前，会把当前字幕备份到本集的 <code>journal/backups</code>，之后的批准不再另存备份。批准写入当前编辑，可用 Ctrl+Z 一步撤销，正式保存仍用 Ctrl+S。改动的时间记为「工具调整」。「已批准」「已驳回」即时记在本集的 <code>review/changeset-decisions.json</code>，重新导入同一变更单时仍显示原决定。撤销字幕编辑后也保留这份批准记录。</p>
 <p>需要整单写入时可用<a href="#cli">命令行</a>的 <code>apply</code>。字段说明见<a href="#changeset-format">变更单格式</a>。自动生成的变更单见<a href="#suggest">规则建议</a>。F1 打开本节。</p>
 </section>
@@ -1235,7 +1286,9 @@ mark { background: var(--mark); color: inherit; }
 <p>在 DuoSub 程序目录下运行 <code>python -m subkit.duosub_cli 命令</code>，并将 <code>src</code> 放进 <code>PYTHONPATH</code>。只读操作和试跑都可在 DuoSub 开着时运行，只读取已保存的工程。</p>
 <ul>
   <li><code>version</code> 显示 DuoSub 版本、提交号、有没有未提交的改动和源码指纹。</li>
-  <li><code>query 工程 --episode E04 --row 62</code> 查一组。也可按 <code>--group</code> 组 ID、<code>--member</code> 成员 ID、<code>--time 1:31.82</code> 或 <code>--text 文字</code> 查。结果包括编辑文字、来源原文、样式、角色、原文或译文栏、时间及来源、特效栏、覆盖项、「不用原字幕特效」开关和最终导出的字幕行。同时给行号和组 ID 时，两者对不上就报错。</li>
+  <li><code>query 工程 --episode E04 --row 62</code> 查一组。也可按 <code>--group</code> 组 ID、<code>--member</code> 成员 ID、<code>--time 1:31.82</code> 或 <code>--text 文字</code> 查。结果包括编辑文字、来源原文、样式、角色、原文或译文栏、时间及来源、特效栏、覆盖项、「不用原字幕特效」开关和最终导出的字幕行。同时给行号和组 ID 时，两者对不上就报错。每个成员还有文字来源 <code>text_src</code>（如 <code>{"by": "tool", "v": "h_…"}</code>：<code>by</code> 是 <code>manual</code>、<code>tool</code>、<code>restore</code> 或 <code>unknown</code>，<code>v</code> 是修改历史里的记录号；没有来源标记为 <code>null</code>）和版本数 <code>versions</code>（含原字幕那一版；这一集没有修改历史时为 <code>null</code>），人读结果写作「文字来源 tool · 共 2 版」。</li>
+  <li><code>history 工程 --episode E04 --row 62</code> 只读列出一组各行的文字版本，和<a href="#text-history-versions">原文面板</a>的版本列表一致：「第 0 版 · 原字幕 · …」，之后每版写着写入方、批次、理由、时间和文字。<code>--member</code> 只列一个成员，<code>--json</code> 输出原始记录。这一集没有修改历史时提示「这一集还没有修改历史」。</li>
+  <li><code>history backfill 工程 [--episode E] [--changesets 文件夹 ...] [--write] [--json]</code> 按备份和变更单<a href="#text-history-backfill">回填</a>开始留痕之前的修改历史，省略 <code>--episode</code> 时处理所有集。默认试跑：每集每一批一行「「批次名」之后：对上 n，对不上 m」，再写「最早的备份之前：来源不详 k」，最后一行合计；已经回填过的不再计入。工程没在 DuoSub 里打开时加 <code>--write</code> 才写入，写完提示「已写入 N 条回填记录」，写入失败时各集的历史文件恢复原样。只往修改历史里加记录，<code>document.json</code> 不变。</li>
   <li><code>status 工程 --manifest 成品清单.json</code> 列出比成品更新的集和导出后被改过的成品。新清单按实际影响导出的输入判断 <code>newer</code>，同时仍报告工程文件的变化。旧清单仍按文件哈希判断。最后一行先写「N 集需要重新导出」，就是 <code>newer</code> 为真的集数。</li>
   <li><code>export 工程 --season --out 成品目录</code> 从已保存的工程导出整季 ASS 和<code>成品清单.json</code>。输出目录要在工程外，DuoSub 开着时也能运行。按视频名加语言后缀命名，无视频时用集号。中文工程默认导出简繁两份。在 <code>subkit-project.json</code> 的 <code>settings.release</code> 中将 <code>zh_both</code> 设为 <code>false</code> 时，只按当前显示规则导出一份。文件名后缀可用 <code>season_suffix</code> 或 <code>season_simplified_suffix</code>、<code>season_traditional_suffix</code> 指定。可重复用 <code>--episode E04</code> 选择集数。默认用 <code>SUBKIT_ASSFONTS</code> 配置的工具内嵌字体，加 <code>--no-embed-fonts</code> 可跳过。发布前会重开工程核对 ASS 和检查段落结构。已有同名成品被改过或没有清单记录时，整次拒绝写入（退出码 1），明确要覆盖时才加 <code>--overwrite-modified</code>。导出或复核出错时退出码为 2。</li>
   <li><code>check 工程 --episode E04 --human</code> 报告<a href="#render-check">渲染与时间问题</a>。默认检查简繁两份，可用 <code>--direction traditional</code> 或 <code>--direction simplified</code> 限定方向。可重复指定 <code>--episode</code>，省略时查整季。用 <code>--only missing_glyph,scroll_unfinished</code> 等限定检查项。<code>--cps-zh</code> 和 <code>--min-duration</code> 可调整默认的 9 字/秒和 500 毫秒。退出码 0 表示没有发现问题，1 表示发现问题，2 表示命令出错。</li>
@@ -1243,9 +1296,9 @@ mark { background: var(--mark); color: inherit; }
   <li><code>suggest 工程 [--episode E]... [--rules top,alt,punct_scope,variant] [--out FILE] [--label TEXT]</code> 检查已保存的字幕。可重复指定集号，省略时查全季。<code>--rules</code> 指定逗号分隔的规则，省略时执行<a href="#suggest">全部四条规则</a>。输出先列建议（<code>kind: "change"</code>），再列提示（<code>kind: "info"</code>），各占一行 JSON，最后汇总条数。<code>--out</code> 只把建议写成变更单，已有文件会报错，没有建议时不创建文件。<code>--label</code> 指定变更单标签，默认 <code>规则建议-YYYYMMDD-HHMMSS</code>。退出码 0 表示没有建议或提示，1 表示有建议或提示，2 表示出错。</li>
   <li><code>signs 工程 --episode E04 --all</code> 检测视频里的片中文字，给出<a href="#signs">画面字对齐</a>建议和重叠提示。</li>
   <li><code>fonts 工程</code> 查看<a href="#template">「输出方向换字体」</a>的设置和模板给出的建议。用 <code>fonts 工程 --direction simplified --map FROM=TO --fallback A,B</code> 试跑简体设置，繁体用 <code>traditional</code>。可重复用 <code>--map</code> 新增或更新映射，<code>--fallback</code> 替换整个候选列表，<code>--clear</code> 清除所选方向的设置。工程没在 DuoSub 里打开时加 <code>--write</code>，程序会把工程设置备份到工程根目录的 <code>journal/backups</code> 再写入。</li>
-  <li><code>apply 工程 变更单.json</code> 默认试跑，逐字段报告核对结果。单集也可在界面<a href="#changeset">逐条批准</a>。工程没在 DuoSub 里打开时加 <code>--write</code>，核对通过才写入。写入前逐集在 <code>journal/backups</code> 保存「变更单前-&lt;label&gt;」，标签移除文件名非法字符，最多取 40 字。写入的时间记为「工具调整」。</li>
+  <li><code>apply 工程 变更单.json</code> 默认试跑，逐字段报告核对结果。单集也可在界面<a href="#changeset">逐条批准</a>。工程没在 DuoSub 里打开时加 <code>--write</code>，核对通过才写入。写入前逐集在 <code>journal/backups</code> 保存「变更单前-&lt;label&gt;」，标签移除文件名非法字符，最多取 40 字。写入的时间记为「工具调整」。要改的文字现在是手改的，这个字段的状态是 <code>warning</code>（算通过，照常写入），说明写「这一行现在是你手改的文字（时间），写入会覆盖它」；写入后人读报告最后一行写「N 行覆盖了手改」，JSON 摘要加 <code>manual_overwrites</code>。写入的字记进<a href="#text-changes">修改历史</a>，写入失败回滚时历史文件也一起恢复。</li>
   <li><code>backups 工程 --episode E04</code> 按时间列出一集的备份和「放弃的自动保存」。</li>
-  <li><code>restore 工程 --episode E04 --backup 文件名</code> 默认试跑，查看与备份的差异。文件名取自 <code>backups</code> 的结果。工程没在 DuoSub 里打开时加 <code>--write</code>，先备份当前已保存的文档为「还原前」，再还原并保存。两份文档内容相同时直接结束。</li>
+  <li><code>restore 工程 --episode E04 --backup 文件名</code> 默认试跑，查看与备份的差异。文件名取自 <code>backups</code> 的结果。工程没在 DuoSub 里打开时加 <code>--write</code>，先备份当前已保存的文档为「还原前」，再还原并保存。两份文档内容相同时直接结束（只差文字来源标记的也算相同）。还原写回的字在<a href="#text-changes">修改历史</a>里记作「还原」。</li>
 </ul>
 <p id="cli-lock"><b>写入和工程占用</b>：<code>--write</code> 只看目标工程有没有在 DuoSub 里打开。DuoSub 开着别的工程时照常写入；开着这个工程时拒绝，提示「《工程名》正在 DuoSub 里打开。先在 DuoSub 里打开别的工程，或者用「文件 → 关闭工程」，再写入。」。下面这些情况也拒绝，提示里写明原因：</p>
 <ul>
@@ -1288,6 +1341,7 @@ mark { background: var(--mark); color: inherit; }
   <thead><tr><th>位置</th><th>字段</th><th>含义</th></tr></thead>
   <tbody>
     <tr><td>顶层</td><td><code>format</code>、<code>format_version</code>、<code>label</code>、<code>changes</code></td><td>格式名固定为 <code>duosub-changeset</code>，版本为 <code>1</code>。填写备份用的标签，以及至少一条变更。</td></tr>
+    <tr><td>顶层</td><td><code>author</code>、<code>batch</code></td><td>可省略。作者（如「Claude」）和批次名，记进<a href="#text-changes">修改历史</a>，在列表筛选「只看某一批改的…」和原文面板的版本里显示。批次名省略时用 <code>label</code>。</td></tr>
     <tr><td>每条变更</td><td><code>id</code>、<code>episode</code>、<code>group</code>、<code>row</code>、<code>member</code>、<code>expect</code>、<code>set</code>、<code>reason</code>、<code>confidence</code></td><td>集号、组 ID、预期现状和非空的新值必填。集号接受 <code>S01E04</code>、<code>E04</code> 或字符串 <code>"4"</code>。编号、行号、原因和把握程度可省略。把握程度填写 <code>high</code>、<code>medium</code> 或 <code>low</code>。成员级修改必须填属于该组的成员 ID，组级修改省略 <code>member</code>。</td></tr>
     <tr><td>每条变更</td><td><code>images</code></td><td>可省略。画面字对齐提供的复核图片路径，按 <code>start</code> 或 <code>end</code> 分组，每组有 <code>before</code> 和 <code>after</code>。</td></tr>
     <tr><td>每条变更</td><td><code>requires</code></td><td>可省略。填写同一变更单、同一集里要先写入的变更 ID，格式为字符串或整数列表。不能依赖自己，也不能互相循环依赖。</td></tr>
@@ -1296,6 +1350,7 @@ mark { background: var(--mark); color: inherit; }
     <tr><td>成员级</td><td><code>text</code>、<code>style</code>、<code>role</code></td><td>编辑器里的文字、该集导出可用的样式名、成员角色。</td></tr>
     <tr><td>成员级</td><td><code>overrides</code>、<code>source_tags_off</code>、<code>effect</code></td><td>整份覆盖项字典、「不用原字幕特效」的布尔值、特效栏文字（写入 <code>null</code> 可恢复原字幕的特效栏）。</td></tr>
     <tr><td>只供核对</td><td><code>start_src</code>、<code>end_src</code>、<code>state</code></td><td>组的起止时间来源（没有记录填 <code>null</code>）及确认状态（<code>auto</code> 或 <code>confirmed</code>）。</td></tr>
+    <tr><td>只供核对（成员级）</td><td><code>text_src</code></td><td>现在的字是谁写的：<code>manual</code>、<code>tool</code>、<code>restore</code>、<code>unknown</code>，没有来源标记填 <code>null</code>。只能写在 <code>expect</code> 里，对不上时这条变更不写入。</td></tr>
   </tbody>
 </table>
 <p>下例分别微调开始时间、替换一个成员的文字、把一组对白移到顶部。集号、组 ID、成员 ID 和现状要从自己的工程中查询。</p>
@@ -1502,8 +1557,8 @@ mark { background: var(--mark); color: inherit; }
   <tr data-action="watch.transform_line"><td>自由变换这一行</td><td><kbd>Alt+T</kbd></td><td>只变换最后点过的一行；Alt+T 不弹时间轴菜单。</td></tr>
   <tr data-action="watch.edit_translation"><td>就地编辑翻译</td><td><kbd>Z</kbd></td><td>就地编辑翻译；对白缺译文时先补空白行。</td></tr>
   <tr data-action="watch.edit_original"><td>就地编辑原文</td><td><kbd>X</kbd></td><td>就地编辑原文；对白缺原文时先补空白行。</td></tr>
-  <tr data-action="play.prev_group"><td>播放上一组</td><td><kbd>←</kbd></td><td>选中并播放上一组（跳过隐藏、空白和只有绘图的组）；F11 不弹出波形。勾选「←／→ 只走改过的行」时只停在有改过或新增行的组（见<a href="#text-changes">改动记号</a>）。</td></tr>
-  <tr data-action="play.next_group"><td>播放下一组</td><td><kbd>→</kbd></td><td>选中并播放下一组（跳过隐藏、空白和只有绘图的组）；F11 不弹出波形。勾选「←／→ 只走改过的行」时只停在有改过或新增行的组（见<a href="#text-changes">改动记号</a>）。</td></tr>
+  <tr data-action="play.prev_group"><td>播放上一组</td><td><kbd>←</kbd></td><td>选中并播放上一组（跳过隐藏、空白和只有绘图的组）；F11 不弹出波形。勾选「←／→ 只走改过的行」时只停在有改过或新增行的组，按当前对比基准；列表选「只标手改」时只停在有手改的组（见<a href="#text-changes">改动记号</a>）。</td></tr>
+  <tr data-action="play.next_group"><td>播放下一组</td><td><kbd>→</kbd></td><td>选中并播放下一组（跳过隐藏、空白和只有绘图的组）；F11 不弹出波形。勾选「←／→ 只走改过的行」时只停在有改过或新增行的组，按当前对比基准；列表选「只标手改」时只停在有手改的组（见<a href="#text-changes">改动记号</a>）。</td></tr>
   <tr data-action="play.frame_back"><td>上一帧</td><td><kbd>Ctrl+←</kbd></td><td>逐帧；与编辑界面的 ← 互换。</td></tr>
   <tr data-action="play.frame_forward"><td>下一帧</td><td><kbd>Ctrl+→</kbd></td><td>逐帧；与编辑界面的 → 互换。</td></tr>
   <tr data-action="watch.edit_menu"><td>编辑菜单</td><td><kbd>Alt+E</kbd></td><td>菜单栏隐藏时在视频左上角弹出；组操作在 Alt+S 字幕菜单。不能改键。</td></tr>
@@ -1584,6 +1639,7 @@ mark { background: var(--mark); color: inherit; }
 <p class="ctx">详细记录见项目里的 <code>CHANGELOG.md</code>。</p>
 <table>
   <tr><th>版本</th><th>新功能</th></tr>
+    <tr><td>0.34.8</td><td>新增<a href="#text-changes">修改历史</a>：记下每次改字是谁写的（手改、工具、还原、来源不详），存在每集的 <code>history.jsonl</code>，导出不变。列表竖线按写入方上色（手改琥珀色，被工具盖掉的手改是琥珀色虚线，工具蓝灰色，来源不详灰色空心），列表可「只标手改」；新筛选「只看手改的行」「只看手改被覆盖的行」「只看某一批改的…」；<a href="#text-history-baseline">对比基准</a>可改成某一批之前。原文面板列出各个版本，可退回到其中一版，手改被盖掉时可「退回到手改版」或「保留工具版本」。观剧模式的小标写「改」「手改」「被覆盖」，方框和圆点按写入方区分；小标改为画在画面上每一行改过的字幕旁，播放时也画（菜单项「选中时小标」改名「小标」）。工具要盖掉手改时照常写入但提醒（变更单显示「待确认 · 手改」）。变更单可写作者和批次。新增<a href="#text-history-backfill">从备份和变更单回填</a>和命令行 <code>history</code>、<code>history backfill</code>。</td></tr>
     <tr><td>0.34.7</td><td>新增<a href="#text-changes">改动记号</a>：标出文字和原字幕不一样的对白和画面字（歌曲不标）。列表里改过的那一轨文字格左边一条细竖线（新增的行是虚线），筛选「只看改过的行」，悬停提示带原字幕；组编辑区输入框下方显示「原字幕：…」，单击打开原文面板，面板最上面逐行对照现在和原字幕；观剧模式可选「选中时小标」（默认）「角上小圆点」「绿色方框」或「不显示」，可改颜色；「←／→ 只走改过的行」让 F10／F11 的方向键只停在改过的组。只看文字，显示规则不算；不写工程文件，导出不变。</td></tr>
     <tr><td>0.34.6</td><td><a href="#render-check">检查渲染</a>的「互压」按播放器实际画出的位置比较：模拟播放器把同层相撞的字幕挤开，报出被挤到别的层、压到本行译文或和自己的振假名分开的行，以及压在别组振假名上的歌词；不再因为不同层、歌曲或没有明确位置而跳过。卡拉 OK 特效新增「同一位置的前后句」（见<a href="#karaoke-fx">卡拉 OK 特效</a>）：默认前一句在后一句开始时消失，后一句只在空当里提前出现，换句时不再两句叠 0.3 秒；选「允许叠（旧版效果）」和 0.34.5 相同。锁文件有多个硬链接时，提示写明原因「锁文件……有多个硬链接，可能被其他程序占用，几秒后重试」，不再只显示「Invalid argument」（见<a href="#cli-lock">命令行</a>）。</td></tr>
     <tr><td>0.34.5</td><td>在光标处拆分：对白组拆开后两组都带原来的译文；时间按读音字数切开，不再出现时长为零的后一组；外侧两端的时间来源保留；F10／F11 里按 Ctrl+K 用就地编辑框的光标拆，没开编辑框时先打开原文、光标放在第一个句读后；光标在句首、句尾时不拆。<br>逐段播放：不再停在隐藏、空白或只有绘图的组（没有字幕的画面）；最后一组播完再按空格播到视频结尾；一组播完往下一组走的途中按 ←（编辑模式 Ctrl+←）重播刚播完的这一组，同 S。振假名和拼音与汉字之间的 2 像素间距改为从描边算起，不再压在汉字描边上（读音节补充高度说明）。新增「更多 ▾ → 歌词 → 不用原字幕特效 ▸」和「恢复原字幕特效 ▸」（这一句／选中的句／整首歌）：歌词行可以不用原字幕自带的特效标签，原字幕不变，可撤销、可恢复。显示为繁体（含「同时导出简体和繁体两份」的繁体那份）时，本来就是繁体的中文默认保持原字，不再换成地区写法或把繁体字当简体再转一次（「這裏」「為你癡迷」「襯托」不再变成「這裡」「為你痴迷」「襯託」），混在里面的简体字照常转换；「繁体用字 ▸」新增三个选项，「中文都当作简体，全部转换」是原来的做法。显示为简体不变。按 ←／→（编辑模式 Ctrl+←／→）播放上一组／下一组时跳过隐藏、空白和只有绘图的组，不再因为没有任何行的隐藏空组跳回 0:00。原字幕画布和模板不同时，滚动特效（特效栏 Banner、Scroll）的速度和范围按画布换算，在 DuoSub 里改过的不再换算；新增「字幕 → 位置」的「去掉滚动特效」「特效栏…」「恢复原字幕的特效栏」和位置栏的「滚动特效 ▾」（见 <a href="#scroll-effect">滚动特效</a>）。精确对话轴：默认打开一集时在后台自动分析，状态栏显示进度、可取消、不弹窗，「设置 ▾ → 台词对齐」可改为只在手动开始时分析；改字、改读音、隐藏、拆句或移词后这一句按新文字重新对齐，不再需要重新分析整集；两种识别不一致时，参考分离人声的能量分别选择开始和结束，优先用起点没有落在连续说话中段的结果；原字幕时间离说话太远、两个模型都对到搜索范围边上时，往那一边放宽 0.5 秒重新对齐；结尾往前对齐时不越过识别出的最后一个音；数字按日语读法对齐；把握极低的模型结果不用；对到相邻一句里的短句改用能量判断；手动把一句拖到或点到它的声音上后，建议改在新位置前后 0.3 秒内重新找，按 Shift+C 也可对当前句重找；显示旧版分析过的台词时用缓存自动重新对齐；按台词对齐的建议被前一句挤得放不下时，波形改用能量建议，图例也显示能量来源；建议结束对齐到前后 300 毫秒内的分离人声能量结束处，句末「て」「で」「か」「と」不再被切掉；建议结束默认不吸附画面切换线（可在「设置 ▾ → 台词对齐」打开），默认延后量改为 160 ms；开始分析时不再先卡住十几秒（见 <a href="#dialogue-align">精确对话轴</a>）。按人声能量的建议在采用后会变时继续找到稳定位置再给出，不再直接不给，有建议的组明显增多（见 <a href="#timing">打轴</a>）。F10 / F11 的波形工具栏加了「位置」一段，看片时不用回编辑界面就能把这一组挪到顶部、底部、左右两侧或底部第二人（见 <a href="#position">位置</a>）。新增<a href="#render-check">检查渲染</a>和<a href="#backups">从备份还原</a>，可定位简繁导出的问题、比较备份并一步撤销还原。<a href="#cli">命令行</a>可查版本、字幕和成品状态，检查渲染，试跑或写入变更单，以及列出或还原备份。写入的时间记为「工具调整」，自动调轴和整集采用依然保护这些时间，提前量学习不计入这些时间。命令行 <code>fonts</code> 可按简繁分别设置导出换字体和补缺字（见 <a href="#cli">命令行</a>）。检查渲染会警告哪些字改用候选字体。命令行可导出整季 ASS 和成品清单，发布前核对导出结果并保护已修改的成品。样式模板可设置<a href="#template">输出方向换字体</a>。文件菜单可导入变更单并<a href="#changeset">逐条批准</a>，每条可一步撤销。命令行试跑和写入<a href="#changeset-format">变更单</a>时按依赖顺序核对。改用仅模板里有的样式时，清除原字幕样式标记。命令行新增<a href="#suggest">规则建议</a>，可把建议保存为变更单。逐条批准时会提示先处理哪些前置条目。界面调整的<a href="#position">字幕位置</a>记为手选，可一步撤销，<a href="#suggest">规则建议</a>会跳过这些行。<br>新增「工程 → <a href="#terms">术语表</a>…」，可登记多种写法并检查全季。命令行 <code>terms</code> 可查已保存的字幕，审议包会把术语不一致列入「待确认问题」。<br>命令行新增 <code>signs</code>，可按视频帧给出<a href="#signs">画面字对齐</a>建议、对照图和硬字幕重叠提示。<br>建议时间<a href="#no-flicker">不再让字幕闪一下</a>：相邻两句要么正好接上，要么至少空两帧，波形建议、<kbd>C</kbd>、整集采用和全季自动采用都照此处理；<a href="#suggest">规则建议</a>新增 <code>flicker</code>，<code>alt</code> 让开后两句正好接上。；推荐时间的<a href="#suggest-confidence">置信等级</a>：整集采用对话框的「置信」栏（默认只勾「高」、按等级筛选、「勾选显示的」「取消显示的」），波形建议线按等级用实线／虚线／点线，图例写出理由；只提示，不自动采用<br>按工程判断占用：DuoSub 开着别的工程时，脚本和命令行照常写入；只拒绝写正打开的那个工程，提示里写明工程名。脚本写入期间 DuoSub 等它写完再打开。新增「文件 → <a href="#project-lock">关闭工程</a>」。命令行和脚本用 <code>require_project_closed</code> 检查（见<a href="#cli-lock">命令行</a>）。导出选择（名字栏、简繁两份、整季后缀、审议包）改为按工程记住。卡拉 OK 特效沿用样式里未唱色和已唱色的透明度（见<a href="#karaoke-fx">卡拉 OK 特效</a>）。</td></tr>

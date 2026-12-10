@@ -17,15 +17,19 @@ from .editor_text import editing_text
 from .merge import MergeSettings
 from .ops import Editor
 from .render_origin import EFFECT_OWN, SOURCE_TAGS_OFF, source_effect, source_id
+from .text_history import WRITERS, TextHistory, manual_overwrite_warning, text_stamp
 from .time_input import parse_time
 
 _GROUP_FIELDS = ("kind", "position", "start", "end", "time_target", "hidden")
 _MEMBER_FIELDS = ("text", "style", "role", "overrides", "source_tags_off", "effect")
-_EXPECT_ONLY = ("start_src", "end_src", "state")
+_EXPECT_ONLY = ("start_src", "end_src", "state", "text_src")
 _TIME_FIELDS = ("start", "end")
 _TIME_SOURCES = ("manual", "adopted", "tool", "autotime")
 _TARGETS = ("group", "original", "translation")
 _TIME_TEXT = re.compile(r"(?:(?:[0-9]+:)?[0-9]{1,2}:)?[0-9]{1,2}\.[0-9]{2}")
+
+
+PASSING_STATUSES = ("ok", "warning")
 
 
 class ChangesetError(ValueError):
@@ -58,6 +62,8 @@ class Change:
 class Changeset:
     label: str
     changes: tuple[Change, ...]
+    author: str | None = None
+    batch: str | None = None
 
 
 class _JSONObject(dict):
@@ -120,6 +126,7 @@ def _validate_field(change, name, value, *, writing):
         "position": ("top", "bottom", "alt"), "role": MEMBER_ROLES,
         "kind": ("dialogue", "sign") if writing else GROUP_KINDS, "state": ("auto", "confirmed"),
         "time_target": _TARGETS, "start_src": (*_TIME_SOURCES, None), "end_src": (*_TIME_SOURCES, None),
+        "text_src": (*WRITERS, None),
     }
     if name in choices:
         if value not in choices[name]:
@@ -184,7 +191,7 @@ def _parse_change(value, index):
     for writing, fields in ((False, expect), (True, values)):
         for name, field_value in fields.items():
             path = ("set." if writing else "expect.") + name
-            if (name in _MEMBER_FIELDS) != (member is not None):
+            if (name in _MEMBER_FIELDS or name == "text_src") != (member is not None):
                 raise change.error(path, "成员级字段需要 member" if member is None else "组级字段不能带 member")
             if writing and name in _EXPECT_ONLY:
                 raise change.error(path, "只能用于核对")
@@ -199,20 +206,26 @@ def _parse_change(value, index):
 
 
 def load_changeset(path: Path) -> Changeset:
-    """Parse UTF-8 JSON, preserving duplicate keys until their field and change are known."""
-    data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_JSONObject)
-    root = _object(data, "单", "", ("format", "format_version", "label", "changes"))
+    return parse_changeset(path.read_text(encoding="utf-8"))
+
+
+def parse_changeset(text: str) -> Changeset:
+    """Parse JSON, preserving duplicate keys until their field and change are known."""
+    data = json.loads(text, object_pairs_hook=_JSONObject)
+    root = _object(data, "单", "", ("format", "format_version", "label", "changes", "author", "batch"))
     if root.get("format") != "duosub-changeset":
         raise ChangesetError("单", "format", "应为 duosub-changeset")
     if type(root.get("format_version")) is not int or root["format_version"] != 1:
         raise ChangesetError("单", "format_version", "应为 1")
     label = _required_string(root.get("label"), "单", "label")
+    author = _required_string(root["author"], "单", "author") if "author" in root else None
+    batch = _required_string(root.get("batch", label), "单", "batch")
     entries = root.get("changes")
     if not isinstance(entries, list) or not entries:
         raise ChangesetError("单", "changes", "应为非空列表")
     changes = tuple(_parse_change(item, index) for index, item in enumerate(entries, 1))
     _dependency_waves(changes)
-    return Changeset(label, changes)
+    return Changeset(label, changes, author=author, batch=batch)
 
 
 def _dependency_waves(changes):
@@ -314,6 +327,8 @@ def _current(doc: Document, group: Group, member: Member | None, field: str):
         return getattr(group, field)
     if field == "text":
         return editing_text(member)
+    if field == "text_src":
+        return text_stamp(member).get("by")
     if field == "source_tags_off":
         return bool(member.extra.get(SOURCE_TAGS_OFF))
     return deepcopy(getattr(member, field))
@@ -336,7 +351,8 @@ def unavailable_change(change: Change, message: str, *, episode=None) -> list[di
     return list(_report(change, episode=episode, error=message))
 
 
-def check_change(doc: Document, change: Change, *, episode=None, styles: StyleCatalog | None = None) -> list[dict]:
+def check_change(doc: Document, change: Change, *, episode=None, styles: StyleCatalog | None = None,
+                 history: TextHistory | None = None) -> list[dict]:
     """Check a change against the exact editor state, returning a row per field."""
     try:
         row = doc.group_index(change.group) + 1
@@ -372,19 +388,23 @@ def check_change(doc: Document, change: Change, *, episode=None, styles: StyleCa
         elif field == "style" and field in change.values and (
                 styles is None or not styles.contains(member, change.values[field])):
             record.update(status="error", message=f"该集导出样式中找不到 {change.values[field]!r}")
+        elif field == "text" and field in change.values and current != change.values[field]:
+            stamp = text_stamp(member)
+            if stamp.get("by") == "manual":
+                record.update(status="warning", message=manual_overwrite_warning(stamp, history))
     return rows
 
 
-def check_changes(doc: Document, changes: Iterable[Change], *, episode=None,
-                  styles: StyleCatalog | None = None) -> list[dict]:
+def check_changes(doc: Document, changes: Iterable[Change], *, episode=None, styles: StyleCatalog | None = None,
+                  history: TextHistory | None = None) -> list[dict]:
     """Check all changes for one resolved episode, including duplicates across episode aliases."""
-    return [row for _, rows in _check_wave(doc, changes, episode=episode, styles=styles, seen=set())
+    return [row for _, rows in _check_wave(doc, changes, episode=episode, styles=styles, history=history, seen=set())
             for row in rows]
 
 
-def _check_wave(doc, changes, *, episode, styles, seen):
+def _check_wave(doc, changes, *, episode, styles, history, seen):
     for change in changes:
-        rows = check_change(doc, change, episode=episode, styles=styles)
+        rows = check_change(doc, change, episode=episode, styles=styles, history=history)
         for record in rows:
             # Member fields are per member: CN and JP text of one group may both change.
             key = (record["group"], record["member"], record["field"])
@@ -423,29 +443,35 @@ def _set_times(editor, group, fields):
 
 
 def apply_changes(editor: Editor, changes: Iterable[Change], *, label: str, styles: StyleCatalog | None = None,
-                  role_styles: dict[str, str] | None = None) -> dict[tuple[str, str | None, str], Any]:
+                  role_styles: dict[str, str] | None = None,
+                  approved_by: str | None = None, changeset: Changeset | None = None,
+                  changeset_sha: str | None = None) -> dict[tuple[str, str | None, str], Any]:
     """Check, apply and verify one resolved episode as one undo step.
 
     Returns the resulting values, keyed by (group ID, member ID or None, field). The caller owns saving.
     """
-    return _apply_changes(editor, tuple(changes), label=label, styles=styles, role_styles=role_styles)
+    return _apply_changes(editor, tuple(changes), label=label, styles=styles, role_styles=role_styles,
+                          approved_by=approved_by, changeset=changeset, changeset_sha=changeset_sha)
 
 
 def apply_changes_with_report(scratch: Editor, changes: Iterable[Change], *, label: str, episode: str,
-                              styles: StyleCatalog | None = None, role_styles: dict[str, str] | None = None
+                              styles: StyleCatalog | None = None, role_styles: dict[str, str] | None = None,
+                              history: TextHistory | None = None, approved_by: str | None = None,
+                              changeset: Changeset | None = None, changeset_sha: str | None = None
                               ) -> tuple[list[dict], dict[tuple[str, str | None, str], Any]]:
     """Apply on a scratch editor, retaining per-field checks in input order even on failure."""
     changes = tuple(changes)
     checked = {}
     try:
         written = _apply_changes(scratch, changes, label=label, styles=styles, role_styles=role_styles,
-                                 episode=episode, checked=checked)
+                                 episode=episode, checked=checked, history=history, approved_by=approved_by,
+                                 changeset=changeset, changeset_sha=changeset_sha)
     except ChangesetError as exc:
         written = {}
         for rows in reversed(checked.values()):
             record = next((row for row in rows if row["id"] == exc.change_id and row["field"] == exc.field), None)
             if record is not None:
-                if record["status"] == "ok":
+                if record["status"] in PASSING_STATUSES:
                     record.update(status="error", message=exc.detail)
                 break
         else:
@@ -459,20 +485,23 @@ def apply_changes_with_report(scratch: Editor, changes: Iterable[Change], *, lab
     return records, written
 
 
-def _apply_changes(editor, changes, *, label, styles, role_styles, episode=None, checked=None):
+def _apply_changes(editor, changes, *, label, styles, role_styles, episode=None, checked=None, history=None,
+                   approved_by=None, changeset=None, changeset_sha=None):
     if not changes:
         return {}
     waves = _dependency_waves(changes)
     role_styles = {**MergeSettings().styles, **(role_styles or {})}
     seen = set()
+    if history is None:
+        history = editor.history.recorder
 
     def check(wave):
         first_error = None
-        for change, rows in _check_wave(editor.doc, wave, episode=episode, styles=styles, seen=seen):
+        for change, rows in _check_wave(editor.doc, wave, episode=episode, styles=styles, history=history, seen=seen):
             if checked is not None:
                 checked[id(change)] = rows
             if first_error is None:
-                first_error = next((row for row in rows if row["status"] != "ok"), None)
+                first_error = next((row for row in rows if row["status"] not in PASSING_STATUSES), None)
         if first_error is not None:
             raise ChangesetError(first_error["id"], first_error["field"], first_error["message"])
 
@@ -491,7 +520,18 @@ def _apply_changes(editor, changes, *, label, styles, role_styles, episode=None,
         tx.keeps_text = not text_changed
         return written
 
-    return editor.history.run(label, apply)
+    batch = (changeset.batch or changeset.label) if changeset is not None else None
+    member_changes = {change.member: change for change in changes if change.member is not None}
+    # A separate style/role row must not replace the attribution of the text edit.
+    member_changes.update((change.member, change) for change in changes if "text" in change.values)
+    with editor.writing(
+        by="tool", tool="改动集", author=changeset.author if changeset is not None else None,
+        batch=batch, batch_label=batch, changeset_sha=changeset_sha, approved_by=approved_by,
+        reasons={mid: change.reason for mid, change in member_changes.items()},
+        confidences={mid: change.confidence for mid, change in member_changes.items()},
+        changes={mid: str(change.id) for mid, change in member_changes.items()},
+    ):
+        return editor.history.run(label, apply)
 
 
 def _write_wave(editor, changes, styles, role_styles):

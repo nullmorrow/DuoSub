@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QApplication, QDialogButtonBox, QHBoxLayout, QInpu
 HELP_ANCHORS = frozenset({"tablet", "transform", "watch", "karaoke", "karaoke-auto", "dialogue-align", "karaoke-fx", "readings", "template", "add-episode",
                           "passages", "oped-import", "lyrics-block", "export", "fonts", "timing", "format", "position", "review",
                           "gloss", "display-rules", "batch", "project", "project-readings", "keys", "changes", "autotime", "pinyin", "people", "review-answers", "hide-mark", "ai-transcribe", "save", "export-season", "video-links", "source-copies", "unify-times", "playback", "display-replacements", "review-packet", "scroll-effect",
-                          "render-check", "backups", "changeset", "terms", "project-lock", "text-changes"})
+                          "render-check", "backups", "changeset", "terms", "project-lock", "text-changes", "text-history-backfill"})
 
 
 def manual_path() -> Path:

@@ -17,21 +17,28 @@ import copy
 import re
 import time
 import unicodedata
-from dataclasses import dataclass, field
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
+from difflib import SequenceMatcher
+from itertools import groupby
 from typing import TYPE_CHECKING, Any, Callable, Collection, Iterable, Mapping, Optional
 
 from ..ass.text import VisibleText
 from ..flicker import is_flicker_gap
-from ..model.document import Annotation, Comment, Document, Group, Member, Run, Tombstone
+from ..model.document import Annotation, Comment, Document, Group, Identity, Member, Run, Tombstone
 from ..languages import get_language
 from ..model.ids import new_id
+from ..model.serialize import run_from_json
 from ..textutil import is_kana
+from .text_history import DEFAULT_WRITER, WRITERS, Writer, text_stamp, writer_for_text
+from .text_origin import JOIN, current_text, hidden_pieces, original_pieces
 
 if TYPE_CHECKING:
     from .autotime_doc import AutoTimePlan
     from .convert import ConvertPlan
     from .passages import ApplySummary, PassagePlan
     from .position import VerticalResult
+    from .text_history import TextHistory
 
 SENT_END = get_language("ja").sentence_punctuation
 SPACES = " 　\t"
@@ -98,6 +105,8 @@ class Transaction:
     reading_rules_changed: bool = False  # invalidate cached engines on do/undo/redo
     preserves_times: bool = False     # a document snapshot already contains the exact stored times
     pre_external: list[tuple[Callable[[], Any], Callable[[Any], None], Any]] = field(default_factory=list)
+    text_records: list[dict] = field(default_factory=list)
+    text_batches: dict[str, dict] = field(default_factory=dict)
 
     def external(self, get: Callable[[], Any], put: Callable[[Any], None]) -> None:
         """Project-level state participating in this undo step."""
@@ -264,21 +273,82 @@ class History:
         self.undone: list[Transaction] = []
         self.limit = limit
         self.listeners: list[Callable[[Transaction, str], None]] = []
+        self.recorder: TextHistory | None = None
+        self.manual_overwrites: list[str] = []
+        self._writers: list[Writer] = []
+        self._scoped_writers: dict[str, tuple[Writer, str | None]] | None = None
 
-    def run(self, label: str, fn: Callable[[Transaction], Any]) -> Any:
+    @contextmanager
+    def writing(self, writer: Writer):
+        active = getattr(self, "_active", None)
+        scoped = self._scoped_writers
+        if active is not None and scoped is not None:
+            # A declaration inside a composite edit may end before the outer step is captured.
+            old_scopes = scoped.copy()
+            recording = self.recorder is not None
+            before = {mid: self._member_text(self.doc.members.get(mid))
+                      for mid, original in active.pre_members.items()
+                      if recording or text_stamp(original).get("by") == "manual"}
+        self._writers.append(writer)
+        try:
+            yield
+        finally:
+            self._writers.pop()
+            if active is not None and scoped is not None:
+                for mid, original in active.pre_members.items():
+                    if not recording and text_stamp(original).get("by") != "manual":
+                        continue
+                    old = before[mid] if mid in before else self._member_text(original)
+                    new = self._member_text(self.doc.members.get(mid))
+                    inner = scoped.get(mid)
+                    if old != new and not (inner is not None and inner is not old_scopes.get(mid) and inner[1] == new):
+                        scoped[mid] = (writer, new)
+
+    @staticmethod
+    def _member_text(member: object) -> str | None:
+        return current_text(member) if isinstance(member, Member) else None
+
+    def _manual_overwrites_for(self, tx: Transaction, writer: Writer,
+                               scoped: dict[str, tuple[Writer, str | None]]) -> list[str]:
+        if writer.by == "manual" and not scoped:
+            return self.manual_overwrites
+        overwritten = []
+        for mid, before in tx.pre_members.items():
+            if text_stamp(before).get("by") != "manual":
+                continue
+            new = self._member_text(tx.doc.members.get(mid))
+            if writer_for_text(writer, scoped, mid, new).by != "manual" and current_text(before) != (new or ""):
+                overwritten.append(mid)
+        return overwritten
+
+    def run(self, label: str, fn: Callable[[Transaction], Any], *,
+            before_commit: Callable[[Transaction], None] | None = None) -> Any:
+        """Persist a durable edit after capture, while failures can still roll it back."""
         active = getattr(self, "_active", None)
         if active is not None:
             return fn(active)
         tx = Transaction(self.doc, label)
         self._active = tx
+        self.manual_overwrites = []
+        recorder = self.recorder
+        scoped = self._scoped_writers = {}
         try:
             result = fn(tx)
+            writer = self._writers[-1] if self._writers else DEFAULT_WRITER
+            if recorder is not None:
+                overwritten = recorder.capture(tx, writer, scoped)
+            else:
+                overwritten = self._manual_overwrites_for(tx, writer, scoped)
+            tx.capture_post()
+            if before_commit is not None:
+                before_commit(tx)
         except Exception:
             tx.undo()           # leave the document exactly as before
             raise
         finally:
             self._active = None
-        tx.capture_post()
+            self._scoped_writers = None
+        self.manual_overwrites = overwritten
         self.doc.revision += 1
         self.done.append(tx)
         del self.done[:-self.limit]
@@ -375,6 +445,35 @@ def split_runs(runs: list[Run], pos: int) -> tuple[list[Run], list[Run]]:
                 right.append(r.slice(k, n))
         seen += n
     return left, right
+
+
+def _position_after_edit(pos: int, opcodes, new_length: int) -> int:
+    for tag, i1, i2, j1, j2 in opcodes:
+        if i1 <= pos <= i2:
+            if tag == "equal":
+                return j1 + pos - i1
+            if tag in ("insert", "delete"):
+                return j1
+            return j1 + (pos - i1) * (j2 - j1) // (i2 - i1)
+    return new_length
+
+
+def _run_identities(runs: Iterable[Run]) -> Iterable[Identity]:
+    for run in runs:
+        if run.kind != "sep" and (run.src is not None or run.ins is not None):
+            yield from (run.identity(k) for k in range(len(run.text)))
+
+
+def _partition_run(run: Run, ids: set[Identity]) -> Iterable[tuple[bool, Run]]:
+    """Split a run into consecutive ranges inside and outside the given identities."""
+    if run.kind == "sep" or (run.src is None and run.ins is None) or not run.text:
+        yield False, run
+        return
+    start = 0
+    for selected, offsets in groupby(range(len(run.text)), key=lambda k: run.identity(k) in ids):
+        end = start + sum(1 for _ in offsets)
+        yield selected, run if end - start == len(run.text) else run.slice(start, end)
+        start = end
 
 
 def phrase_breaks(member: Member) -> list[int]:
@@ -490,6 +589,12 @@ def _split_time_sources(original: Member, head: Member, tail: Member, confirmed:
 
 
 # ------------------------------------------------------------------ editor facade
+@dataclass(frozen=True)
+class RevertResult:
+    exact: bool
+    message: str | None
+
+
 class Editor:
     """All user-facing edits of one document.  ``sources`` maps source ids to Source objects
     (needed to rebuild runs from the read-only source text)."""
@@ -506,6 +611,20 @@ class Editor:
             character_book.set_sources(sources)
         self.reading_engine_factory = reading_engine_factory
         self.pinyin_words_factory = pinyin_words_factory
+
+    @property
+    def manual_overwrites(self) -> list[str]:
+        """Members overwritten by a non-manual writer in the latest outermost edit."""
+        return self.history.manual_overwrites
+
+    def writing(self, by: str = "tool", *, tool=None, author=None, batch=None, batch_label=None,
+                changeset_sha=None, reasons=None, confidences=None, changes=None, device=None, approved_by=None):
+        """Declare who writes text in this scope. Inner declarations take precedence."""
+        if by not in WRITERS:
+            raise ValueError(f"无效的文字写入方：{by}")
+        return self.history.writing(Writer(by=by, tool=tool, author=author, batch=batch, batch_label=batch_label,
+                                           changeset_sha=changeset_sha, reasons=reasons, confidences=confidences,
+                                           changes=changes, device=device, approved_by=approved_by))
 
     def restore_document(self, other: Document, label: str = "从备份还原") -> bool:
         """Replace the document in place, preserving the history's revision clock."""
@@ -553,7 +672,8 @@ class Editor:
             doc.structure_changed()
             return True
 
-        return self.history.run(label, apply)
+        with self.writing(by="restore", tool="从备份还原"):
+            return self.history.run(label, apply)
 
     # -------------------------------------------------------------- speakers
     def same_label_candidates(self, mid: str, *, whole_group: bool = True,
@@ -1169,7 +1289,15 @@ class Editor:
         selected = {g.id for g in self.doc.groups if g.id in requested}
         if not selected:
             return []
-        return self.history.run("复制一组", lambda tx: apply(tx, selected))
+        def duplicate(tx: Transaction) -> list[str]:
+            if self.history.recorder is not None:
+                for group in self.doc.groups:
+                    if group.id in selected:
+                        for mid in group.members:
+                            tx.member(mid)  # Copies use fresh identities. Keep the originals for lineage.
+            return apply(tx, selected)
+
+        return self.history.run("复制一组", duplicate)
 
     def add_missing_language(self, texts: Mapping[str, str], lane: str, *, languages=None, styles=None,
                              allow_empty: bool = False) -> list[str]:
@@ -1258,13 +1386,11 @@ class Editor:
         characters keep their identity (provenance, readings); removed source characters get
         tombstones; typed characters become an insertion run. ``span`` constrains the diff to
         editing-text offsets [a, b), preserving every character outside an explicit selection."""
-        import difflib
-
         old = self.visible_text(mid)
         if old == new_text and _gloss_marks is None:
             return False
         if span is None:
-            ops_ = difflib.SequenceMatcher(None, old, new_text, autojunk=False).get_opcodes()
+            ops_ = SequenceMatcher(None, old, new_text, autojunk=False).get_opcodes()
             position_ops = ops_
         else:
             a, b = span
@@ -1273,18 +1399,8 @@ class Editor:
                 raise ValueError("Replacement must stay inside the selected span")
             # Repeated text outside a selected range must keep its own identities.
             ops_ = [(tag, a + i, a + j, a + k, a + l) for tag, i, j, k, l in
-                    difflib.SequenceMatcher(None, old[a:b], new_text[a:end], autojunk=False).get_opcodes()]
+                    SequenceMatcher(None, old[a:b], new_text[a:end], autojunk=False).get_opcodes()]
             position_ops = [("equal", 0, a, 0, a), *ops_, ("equal", b, len(old), end, len(new_text))]
-
-        def tag_position(pos: int) -> int:
-            for tag, i1, i2, j1, j2 in position_ops:
-                if i1 <= pos <= i2:
-                    if tag == "equal":
-                        return j1 + pos - i1
-                    if tag in ("insert", "delete"):
-                        return j1
-                    return j1 + (pos - i1) * (j2 - j1) // (i2 - i1)
-            return len(new_text)
 
         def position_tags(text: str) -> list[tuple[str, str]]:
             from ..ass.state import POSITION
@@ -1308,7 +1424,8 @@ class Editor:
             tags, runs, offset = {}, [], 0
             for run in mm.runs:
                 if run.kind == "tag" and not is_private_run(run):
-                    tags.setdefault(tag_position(offset), []).append(run)
+                    pos = _position_after_edit(offset, position_ops, len(new_text))
+                    tags.setdefault(pos, []).append(run)
                 else:
                     runs.append(run)
                     if run.kind != "tag":
@@ -1896,6 +2013,227 @@ class Editor:
     def insert_text(self, mid: str, pos: int, text: str) -> None:
         old = self.visible_text(mid)
         self.replace_text(mid, old[:pos] + text + old[pos:], span=(pos, pos), _history_label="输入文字")
+
+    def revert_text(self, member_id: str, record_id: str | None, *, history: TextHistory) -> RevertResult:
+        """Restore a listed version as one manual edit, preserving source ownership."""
+        member = self.doc.members[member_id]
+        entries = history.version_list(member, self.doc, self.sources, include_prehistory=history.path.is_file())
+        entry = entries[0] if record_id is None else next((v for v in entries if v.record_id == record_id), None)
+        if entry is None:
+            raise ValueError("这一行没有这个文字版本")
+        if entry.text is None:
+            raise ValueError("这一版没有可退回的文字")
+        current = current_text(member)
+        if entry.text == current:
+            return RevertResult(True, None)
+
+        hidden = hidden_pieces(self.doc, member)
+        if record_id is None:
+            stones = [stone for stone in self.doc.tombstones if stone.member == member_id]
+            target = self._source_version_runs(member, stones, hidden)
+        else:
+            stored = history.record(record_id).get("runs")
+            target = None if stored is None and entry.text else [run_from_json(r) for r in stored or ()]
+        result = RevertResult(False, None)
+        if target is not None and "".join(r.text for r in target if r.kind != "tag") == entry.text:
+            target = self._revert_tags(member, target, current, entry.text, hidden if record_id is None else ())
+            identities = list(_run_identities(target))
+            ids = set(identities)
+            if len(ids) == len(identities):
+                result = self._revert_ownership(member, ids, hidden)
+        else:
+            ids = set()
+
+        label = f"退回到第 {entry.number} 版"
+        with self.writing(by="manual", tool="DuoSub"):
+            if result.exact:
+                self.history.run(label, lambda tx: self._restore_version_runs(tx, member_id, target, ids, hidden))
+            else:
+                self.replace_text(member_id, entry.text, _history_label=label)
+        return result
+
+    def _source_version_runs(self, member: Member, stones: list[Tombstone], hidden: list[Comment]) -> list[Run] | None:
+        pieces, basis = original_pieces(member, self.sources, stones, hidden)
+        if basis != "source":
+            return None
+        joins, offset = {}, 0
+        for text, how in pieces:
+            if how == JOIN:
+                joins[offset] = text
+            else:
+                offset += len(text)
+
+        candidates = [r for owner in (member, *hidden) for r in owner.runs if r.kind == "text" and r.src is not None]
+        candidates.extend(Run(s.text, src=s.src, e=s.e, a=s.a, b=s.b) for s in stones)
+        seen, runs, offset = set(), [], 0
+        for run in sorted(candidates, key=lambda r: (r.src, r.e, r.a)):
+            for claimed, part in _partition_run(run, seen):
+                if claimed:
+                    continue
+                if offset in joins:
+                    text = joins[offset]
+                    prev = runs[-1]
+                    # An edge hide can trim one source space from both pieces.
+                    # Reclaim it only when no member, comment or tombstone owns it.
+                    if (prev.src == part.src and prev.e == part.e and prev.b + len(text) == part.a
+                            and self._src_text(part.src, part.e)[prev.b:part.a] == text
+                            and not self._deleted(part.src, part.e, prev.b, part.a)
+                            and self._revert_ownership(member, {("s", part.src, part.e, prev.b)}, []).exact):
+                        runs.append(Run(text, src=part.src, e=part.e, a=prev.b, b=part.a))
+                    else:
+                        runs.append(Run(text, "sep"))
+                runs.append(part)
+                seen.update(_run_identities((part,)))
+                offset += len(part.text)
+        # Only join adjacent identities. Gaps shown as spaces by the comparison
+        # view need not be owned by this member.
+        return _normalize_runs(runs, self._src_text, lambda *_: True)
+
+    @staticmethod
+    def _revert_tags(member: Member, target: list[Run], old: str, new: str, hidden: Iterable[Comment]) -> list[Run]:
+        from .editor_text import is_private_run
+
+        opcodes = SequenceMatcher(None, old, new, autojunk=False).get_opcodes()
+        removed = [(i1, i2) for kind, i1, i2, _, _ in opcodes if kind in ("replace", "delete")]
+        runs = [r for r in target if r.kind != "tag"]
+        source_positions, escape_boundaries, offset = [], {}, 0
+        for run in runs:
+            if run.src is not None:
+                source_positions.append((run, offset))
+            elif run.kind == "sep" and run.text in (r"\N", r"\n", r"\h"):
+                escape_boundaries[offset + 1] = offset
+            offset += len(run.text)
+
+        tags = {}
+
+        def place(tag: Run, pos: int) -> None:
+            if tag.src is not None:
+                # A full rewrite can collapse a source tag onto a boundary.
+                # When its source text returns, keep the tag in source order.
+                low, high = 0, len(new)
+                for run, at in source_positions:
+                    if run.src != tag.src:
+                        continue
+                    if (run.e, run.b) <= (tag.e, tag.a):
+                        low = max(low, at + len(run.text))
+                    if (run.e, run.a) >= (tag.e, tag.b):
+                        high = min(high, at)
+                pos = max(low, min(pos, high))
+            tags.setdefault(escape_boundaries.get(pos, pos), []).append(tag)
+
+        context = {(r.src, r.e) for r in runs if r.src is not None}
+        context.update((r.render_src, r.render_e) for r in runs if r.render_src is not None)
+        for comment in hidden:
+            if comment.position.get("before") == member.id:
+                for run in comment.runs:
+                    if run.kind == "tag" and run.src is not None:
+                        place(run, 0)
+        offset = 0
+        for run in member.runs:
+            if run.kind != "tag":
+                offset += len(run.text)
+                continue
+            if run.src is None and is_private_run(run) and any(
+                    a < offset <= b or a == offset == 0 for a, b in removed):
+                continue
+            if not run.text and run.render_src is not None and (run.render_src, run.render_e) in context:
+                continue
+            place(run, _position_after_edit(offset, opcodes, len(new)))
+            if run.src is not None:
+                context.add((run.src, run.e))
+            if run.render_src is not None:
+                context.add((run.render_src, run.render_e))
+        for comment in hidden:
+            if comment.position.get("before") != member.id:
+                for run in comment.runs:
+                    if run.kind == "tag" and run.src is not None:
+                        place(run, len(new))
+        # A stored empty tag can supply rendering context for a fully typed version.
+        for run in target:
+            key = run.render_src, run.render_e
+            if run.kind == "tag" and not run.text and run.render_src is not None and key not in context:
+                place(run, 0)
+                context.add(key)
+        for pos, controls in sorted(tags.items(), reverse=True):
+            left, right = split_runs(runs, pos)
+            runs = left + controls + right
+        return runs
+
+    def _revert_ownership(self, member: Member, ids: set[Identity], hidden: Collection[Comment]) -> RevertResult:
+        source_ids = {ident for ident in ids if ident[0] == "s"}
+        origins = {ident[:-1] for ident in ids}
+
+        def overlaps(runs: Iterable[Run]):
+            for run in runs:
+                first = run.identity(0)
+                if first is not None and first[:-1] in origins:
+                    yield from (ident for ident in _run_identities((run,)) if ident in ids)
+
+        allowed = {comment.id for comment in hidden}
+        typed_conflict = False
+        for group in self.doc.groups:
+            others = [self.doc.members[mid] for mid in group.members if mid != member.id]
+            others.extend(self.doc.comments[cid] for cid in group.comments if cid not in allowed)
+            for owner in others:
+                shared = set(overlaps(owner.runs))
+                if shared & source_ids:
+                    row = self.doc.group_index(owner.group) + 1
+                    return RevertResult(False, f"原字已在第 {row} 行，按文字退回")
+                typed_conflict |= bool(shared)
+
+        used_spans = {(r.get("src"), r.get("e"), r.get("a"), r.get("b"))
+                      for r in self.doc.rules if r.get("kind") == "span_text"}
+        for _, sid, event in {ident[:-1] for ident in source_ids}:
+            src = self.sources.get(sid)
+            if src is None or event is None or not 0 <= event < len(src.events):
+                return RevertResult(False, None)
+            for span in src.spans_of(event):
+                if (sid, event, span.a, span.b) not in used_spans and any(
+                        ("s", sid, event, k) in source_ids for k in range(span.a, span.b)):
+                    return RevertResult(False, None)
+        return RevertResult(not typed_conflict, None)
+
+    def _restore_version_runs(self, tx: Transaction, mid: str, runs: list[Run], ids: set[Identity],
+                              hidden: list[Comment]) -> None:
+        member = tx.member(mid)
+        stones = tx.tombstones()
+        restored = []
+        for stone in stones:
+            run = Run(stone.text, src=stone.src, e=stone.e, a=stone.a, b=stone.b)
+            for visible, part in _partition_run(run, ids):
+                if not visible:
+                    restored.append(stone if part is run else replace(stone, a=part.a, b=part.b, text=part.text))
+
+        now = self._now()
+        for current in member.runs:
+            if current.src is not None:
+                for kept, cut in _partition_run(current, ids):
+                    if not kept and cut.text:
+                        restored.append(Tombstone(cut.src, cut.e, cut.a, cut.b, cut.text, tx.op, mid, "user", now))
+        stones[:] = restored
+
+        for comment in hidden:
+            parts = [(visible, piece) for run in comment.runs for visible, piece in _partition_run(run, ids)]
+            if not any(visible for visible, _ in parts):
+                continue
+            # Keep each remaining block: a restored character can now sit between
+            # two pieces of the original hidden comment in source order.
+            remaining = [[run for _, run in group] for visible, group in groupby(parts, key=lambda item: item[0])
+                         if not visible]
+            tg = tx.group(comment.group)
+            tx.comment(comment.id)
+            del self.doc.comments[comment.id]
+            index = tg.comments.index(comment.id)
+            replacements = []
+            for piece in remaining:
+                if any(run.kind != "sep" for run in piece):
+                    cid = comment.id if not replacements else new_id("c_")
+                    tx.add_comment(replace(comment, id=cid, runs=piece))
+                    replacements.append(cid)
+            tg.comments[index:index + 1] = replacements
+        member.runs = runs
+        member.rev += 1
+        self._drop_detached(tx, member)
 
     # ---- deleting: the source text of what is deleted gets tombstones (it never comes back by itself)
     def _tx_drop_member(self, tx: Transaction, mid: str, now: str) -> None:

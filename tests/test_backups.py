@@ -257,6 +257,10 @@ class BackupCliTests(unittest.TestCase):
         restored = load_document(path)
         expected = deepcopy(self.previous)
         expected.revision = self.episode.document.revision + 1
+        history_file = self.episode.dir / "history.jsonl"
+        records = [json.loads(line) for line in history_file.read_text(encoding="utf-8").splitlines()]
+        record, = [row for row in records if row.get("type") == "text"]
+        expected.members["m_first"].extra["text_src"] = {"by": "restore", "v": record["id"]}
         self.assertEqual(document_to_json(restored), document_to_json(expected))
 
     def test_cli_write_identical_content_is_read_only(self):

@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import html
 from collections import defaultdict
+from datetime import datetime
+from difflib import SequenceMatcher
 from typing import Optional
 
 from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtWidgets import QTextBrowser
 
-from subkit.core.text_origin import CHANGED, DELETED, HIDDEN, NEW, TextOrigins
+from subkit.core.text_history import TextHistory, VersionEntry
+from subkit.core.text_origin import CHANGED, DELETED, HIDDEN, NEW, TextOrigins, current_text
 from subkit.languages import lane_label
-from subkit.model.document import Document, Group
+from subkit.model.document import Document, Group, Member
 from subkit.model.source import Source
 
 
@@ -29,9 +32,38 @@ def _fmt(ms: int) -> str:
     return f"{ms // 60000}:{ms % 60000 / 1000:06.3f}"
 
 
+def _version_diff(entry: VersionEntry) -> str:
+    previous, current = entry.previous_text, entry.text or ""
+    if previous is None:
+        return _piece_html(current)
+    parts = []
+    for kind, a, b, c, d in SequenceMatcher(None, previous, current, autojunk=False).get_opcodes():
+        if kind in ("delete", "replace"):
+            parts.append(_piece_html(previous[a:b], DELETED_STYLE))
+        if kind in ("equal", "insert", "replace"):
+            parts.append(_piece_html(current[c:d], "" if kind == "equal" else TYPED_STYLE))
+    return "".join(parts)
+
+
+def _version_time(at: str | None) -> str:
+    if not at:
+        return ""
+    try:
+        return datetime.fromisoformat(at).strftime("%m-%d %H:%M")
+    except ValueError:
+        return ""
+
+
+def _version_link(action: str, mid: str, rid: str, label: str) -> str:
+    anchor = html.escape(f"{action}:{mid}:{rid}")
+    return f"<a href='{anchor}'>{label}</a>"
+
+
 class SourcePanel(QTextBrowser):
     help_anchor = "review"
     groupRequested = Signal(str)
+    revertRequested = Signal(str, str)
+    keepToolRequested = Signal(str, str)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -40,30 +72,80 @@ class SourcePanel(QTextBrowser):
         self.doc: Optional[Document] = None
         self.sources: dict[str, Source] = {}
         self.origins: Optional[TextOrigins] = None
+        self.history: Optional[TextHistory] = None
         self.languages: dict[str, str] = {}
         self._owner: dict[tuple[str, int, int], str] = {}
 
     def set_data(self, doc: Optional[Document], sources: dict[str, Source],
-                 origins: Optional[TextOrigins] = None, *, languages=None) -> None:
+                 origins: Optional[TextOrigins] = None, *, languages=None, history: Optional[TextHistory] = None) -> None:
         self.doc, self.sources, self.origins = doc, sources, origins
+        self.history = history
         self.languages = dict(languages or {})
 
     def _clicked(self, url: QUrl) -> None:
-        gid = url.toString().removeprefix("g:")
-        if gid:
-            self.groupRequested.emit(gid)
+        action, _, target = url.toString().partition(":")
+        if action == "g" and target:
+            self.groupRequested.emit(target)
+        elif action in ("revert", "keep"):
+            mid, _, rid = target.partition(":")
+            if mid and rid:
+                if action == "revert":
+                    self.revertRequested.emit(mid, "" if rid == "0" else rid)
+                else:
+                    self.keepToolRequested.emit(mid, rid)
+
+    def _versions(self, member: Member, status: str) -> list[str]:
+        entries = self.history.version_list(member, self.doc, self.sources, include_prehistory=True)
+        blocks = []
+        if status not in (CHANGED, NEW):
+            if not any(entry.record_id for entry in entries):
+                return []
+            lane = html.escape(lane_label(member.lane, self.languages))
+            blocks.append(f"<p><strong>{lane} · 现在与原字幕相同</strong></p>")
+        overwritten = self.history.overwritten_record(member)
+        if overwritten is not None:
+            manual = overwritten["manual"]
+            links = []
+            if manual is not None:
+                links.append(_version_link("revert", member.id, manual["id"], "退回到手改版"))
+            links.append(_version_link("keep", member.id, overwritten["tool"]["id"], "保留工具版本"))
+            blocks.append(f"<p>手改被工具覆盖：{'　'.join(links)}</p>")
+        blocks.append(f"<p>版本（共 {len(entries)} 版）</p>")
+        current = current_text(member)
+        for entry in entries:
+            if entry.separator:
+                blocks.append(f"<p style='color:#8c959f;font-style:italic'>{_piece_html(entry.separator)}</p>")
+            writer = f"回填 · {entry.writer}" if entry.backfilled else entry.writer
+            fields = (f"第 {entry.number} 版", writer, entry.batch_label, entry.reason, _version_time(entry.at))
+            line = " · ".join(_piece_html(field) for field in fields if field) + " · " + _version_diff(entry)
+            style = "white-space:pre-wrap"
+            if entry.undone:
+                line += "（已撤销）"
+                style += ";color:#8c959f"
+            rid = "0" if entry.number == 0 else entry.record_id
+            if rid and entry.text is not None and entry.text != current:
+                line += "   " + _version_link("revert", member.id, rid, "退回到这一版")
+            blocks.append(f"<p style='{style}'>{line}</p>")
+        return blocks
 
     def _comparison(self, g: Group) -> list[str]:
         if self.origins is None:
             return []
         blocks = []
         original_styles = {DELETED: DELETED_STYLE, HIDDEN: HIDDEN_STYLE}
+        show_versions = self.history is not None and self.history.has_records
         for mid in g.members:
-            status = self.origins.status(mid)
+            origin = self.origins.get(mid)
+            if origin is None:
+                continue
+            status = origin.status
+            member = self.doc.members[mid]
             if status not in (CHANGED, NEW):
+                if show_versions:
+                    blocks.extend(self._versions(member, status))
                 continue
             original, current = self.origins.pieces(mid)
-            lane = html.escape(lane_label(self.doc.members[mid].lane, self.languages))
+            lane = html.escape(lane_label(member.lane, self.languages))
             label = "改过" if status == CHANGED else "新增"
             now = "".join(_piece_html(text, TYPED_STYLE if typed else "") for text, typed in current)
             block = f"<strong>{lane} · {label}</strong><br>现在：{now}"
@@ -71,6 +153,8 @@ class SourcePanel(QTextBrowser):
                 before = "".join(_piece_html(text, original_styles.get(kind, "")) for text, kind in original)
                 block += f"<br>原字幕：{before}"
             blocks.append(f"<p style='white-space:pre-wrap'>{block}</p>")
+            if show_versions:
+                blocks.extend(self._versions(member, status))
         return blocks
 
     def show_group(self, g: Optional[Group], *, context: int = 3) -> None:

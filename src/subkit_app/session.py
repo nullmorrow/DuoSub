@@ -19,7 +19,8 @@ from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Signal, Slot
 
 from subkit.core.ops import Editor, Transaction
 from subkit.core.readings import annotate_member
-from subkit.core.text_origin import TextOrigins
+from subkit.core.text_history import TextHistory
+from subkit.core.text_origin import CHANGED, NEW, SAME, TextOrigins, is_tracked
 from subkit.core.workspace import Episode, Project
 from subkit.model.document import Group
 from subkit.proc import CancelledError, KillableRun
@@ -90,6 +91,51 @@ class PreviewJob(QRunnable):
             self.finished.set()
 
 
+class TextMarks:
+    """Whether each line differs from this episode's selected comparison baseline."""
+
+    def __init__(self, origins: TextOrigins, history: TextHistory) -> None:
+        self.origins = origins
+        self.history = history
+        self.batch_id: str | None = None
+        self._statuses: dict[str, str] = {}
+
+    def set_batch(self, batch_id: str | None) -> None:
+        self.batch_id = batch_id
+        self.invalidate()
+
+    def invalidate(self) -> None:
+        self._statuses.clear()
+
+    def status(self, mid: str) -> str:
+        if self.batch_id is None:
+            return self.origins.status(mid) or SAME
+        status = self._statuses.get(mid)
+        if status is None:
+            doc = self.origins.doc
+            member = doc.members.get(mid)
+            status = (self.history.changed_since(member, self.batch_id)
+                      if member is not None and is_tracked(doc, member) else SAME)
+            self._statuses[mid] = status
+        return status
+
+    def group_status(self, gid: str) -> str | None:
+        if self.batch_id is None:
+            return self.origins.group_status(gid)
+        try:
+            members = self.origins.doc.group(gid).members
+        except KeyError:
+            return None
+        best = None
+        for mid in members:
+            status = self.status(mid)
+            if status == CHANGED:
+                return CHANGED
+            if status == NEW:
+                best = NEW
+        return best
+
+
 class EpisodeSession(QObject):
     changed = Signal(object)                 # set of group ids touched (empty set = structure changed)
     previewReady = Signal(str, object, object)   # path, AssDocument, report (owners → what was clicked)
@@ -141,6 +187,10 @@ class EpisodeSession(QObject):
         self._autosave = QTimer(self)
         self._autosave.setInterval(30_000)
         self._autosave.timeout.connect(self.autosave)
+        history = episode.text_history
+        history.attach(self.editor)
+        self.marks = TextMarks(self.origins, history)
+        self.changed.connect(self.marks.invalidate)
         self._autosave.start()
 
     # ------------------------------------------------------------ document
@@ -230,6 +280,11 @@ class EpisodeSession(QObject):
         self.saved.emit()
         self.status.emit(f"已保存 {time.strftime('%H:%M:%S')}")
 
+    def acknowledge_text_version(self, member_id: str, record_id: str) -> None:
+        with self.lock:
+            self.episode.text_history.ack(member_id, record_id)
+        self.marks.invalidate()
+
     @Slot()
     def autosave(self) -> None:
         if self._closed or not self.dirty or self._autosaved_revision == self.doc.revision:
@@ -237,7 +292,9 @@ class EpisodeSession(QObject):
         from subkit.model.serialize import document_to_json, write_json_atomic
 
         with self.lock:
-            write_json_atomic(self.episode.dir / "journal" / "autosave.json", document_to_json(self.doc))
+            journal = self.episode.dir / "journal"
+            self.episode.text_history.write_autosave(journal)
+            write_json_atomic(journal / "autosave.json", document_to_json(self.doc))
             self._autosaved_revision = self.doc.revision
         self.recovery_saved_at = time.time()
         self.saveStateChanged.emit()
@@ -247,9 +304,13 @@ class EpisodeSession(QObject):
     # ------------------------------------------------------------ preview
     def close(self) -> None:
         """Retire this episode; running jobs may finish but cannot publish results."""
+        if self._closed:
+            return
         self._closed = True
         self._debounce.stop()
         self._autosave.stop()
+        self.marks.set_batch(None)
+        self.episode.reset_text_history()
         self._preview_wanted = False
         job, self._preview_job = self._preview_job, None
         if job is not None:

@@ -573,7 +573,7 @@ class TabletBackend(QObject):
                     raise ValueError("Member is outside group")
                 if not isinstance(args["text"], str):
                     raise ValueError("Invalid text")
-                w._on_text(mid, args["text"])
+                w._on_text(mid, args["text"], device="tablet")
             elif op in ("set_reading", "no_ruby"):
                 mid, a, b, text = reading_range
                 scope = {"only-here": 0, "episode": 1, "project": 2}[args.get("scope", "only-here")]
@@ -640,12 +640,14 @@ class TabletBackend(QObject):
         previous_dictionary = dictionary.read_bytes() if dictionary.exists() else None
 
         def commit(tx):
-            apply(tx)
+            # The edit, its source stamps and its durable ID share the document's atomic replacement.
             s.doc.extra.setdefault(receipt_kind, {})[key] = result or self._result()
-            # The edit and its durable ID share the document's atomic replacement.
+            s.episode.text_history.flush(step_records=[*tx.text_batches.values(), *tx.text_records])
             save_document(s.doc, s.episode.dir / "document.json")
+
         try:
-            s.editor.history.run(label, commit)
+            with s.lock, s.editor.writing(by="manual", tool="DuoSub", device="tablet"):
+                s.editor.history.run(label, apply, before_commit=commit)
         except Exception:
             s.doc.extra = previous
             current_dictionary = dictionary.read_bytes() if dictionary.exists() else None

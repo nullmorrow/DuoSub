@@ -733,4 +733,5 @@ def apply(editor: Editor, plan: PassagePlan, chosen_ids: Iterable[str], *,
             raise ValueError("passage application introduced document validation errors")
         return summary
 
-    return editor.history.run(f"套用重复段落《{plan.name}》", run)
+    with editor.writing(by="tool", tool="重复段落"):
+        return editor.history.run(f"套用重复段落《{plan.name}》", run)

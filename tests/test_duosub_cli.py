@@ -300,6 +300,7 @@ class QueryTests(unittest.TestCase):
             "layer": 2, "start": 91815, "end": 93000, "time_src": {"start": "tool", "end": None},
             "text": "句後半", "source": self.raw, "effect": "Banner;10;0", "effect_from_source": True,
             "overrides": {"pos": [100, 200]}, "pos_src": "manual", "source_tags_off": True, "hidden": 1,
+            "text_src": None, "versions": None,
         })
         self.assertIsNone(chinese["pos_src"])
         self.assertEqual(chinese["time_src"], {"start": "manual", "end": "manual"})

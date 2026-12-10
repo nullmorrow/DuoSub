@@ -13,7 +13,8 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QCompleter, Q
 from subkit.ass.text import plain_text, tokenize
 from subkit.core.readings import anchor_positions, display_annotations, pieces_of, visible_map
 from subkit.core.editor_text import GLOSS_MARK, editing_text
-from subkit.core.text_origin import CHANGED, NEW, TextOrigin, TextOrigins, normalized
+from subkit.core.text_history import BEFORE_HISTORY_LABEL, TextHistory
+from subkit.core.text_origin import CHANGED, NEW, SAME, TextOrigin, TextOrigins, normalized
 from subkit.languages import JAPANESE_ONLY, lane_label
 from subkit.model.document import Annotation, Document, Group, Member
 
@@ -408,13 +409,17 @@ class _OriginLine(QLabel):
         self.setStyleSheet("color:#6e7781; font-size:10pt;")
         self.hide()
 
-    def set_origin(self, origin: Optional[TextOrigin]) -> None:
+    def set_origin(self, origin: Optional[TextOrigin], *, count: int = 0, before_history: bool = False) -> None:
         text = ""
         if origin is not None:
-            if origin.status == CHANGED:
+            if origin.status == CHANGED or (origin.status == SAME and count):
                 text = f"原字幕：{normalized(origin.original)}"
+                if before_history and origin.status == CHANGED:
+                    text = f"改过 · {BEFORE_HISTORY_LABEL}　{text}"
             elif origin.status == NEW:
                 text = "新增的行（原字幕里没有）"
+            if text and count:
+                text += f"　共 {count} 版"
         self._full_text = text
         self.setToolTip(f"<qt>{html.escape(text)}</qt>" if "<" in text else text)
         self._elide()
@@ -520,6 +525,7 @@ class GroupEditor(QWidget):
         self.doc: Optional[Document] = None
         self.group: Optional[Group] = None
         self.origins: Optional[TextOrigins] = None
+        self.text_history: Optional[TextHistory] = None
         self.character_book = None
         self.recent_speakers = []
         self.speaker_combos = {}
@@ -848,7 +854,14 @@ class GroupEditor(QWidget):
         return row
 
     def _set_origin_label(self, label: _OriginLine, member: Optional[Member]) -> None:
-        label.set_origin(self.origins.get(member.id) if self.origins is not None and member is not None else None)
+        origin = self.origins.get(member.id) if self.origins is not None and member is not None else None
+        history = self.text_history
+        if origin is None or history is None or not history.has_records:
+            label.set_origin(origin)
+            return
+        entries = history.version_list(member, self.doc, self.origins.sources, include_prehistory=True)
+        count = len(entries) if any(entry.record_id for entry in entries) else 0
+        label.set_origin(origin, count=count, before_history=history.mark_state(member) == "before_history")
 
     def _traditional_note(self, member):
         label = QLabel()

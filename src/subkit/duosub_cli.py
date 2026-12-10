@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime
 import hashlib
 import json
@@ -21,18 +22,21 @@ from time import perf_counter
 from .ass.timefmt import cs_to_ass
 from .core import instance
 from .core.backups import DIFF_LABELS, diff_documents, list_backups, same_document_content
-from .core.changeset import (ChangesetError, apply_changes, apply_changes_with_report, changeset_backup_label,
-                             check_changes, episode_styles, load_changeset, member_time_sources, unavailable_change,
-                             validate_dependency_episodes)
+from .core.changeset import (PASSING_STATUSES, ChangesetError, apply_changes, apply_changes_with_report,
+                             changeset_backup_label, check_changes, episode_styles, member_time_sources,
+                             parse_changeset, unavailable_change, validate_dependency_episodes)
 from .core.delivery import export_inputs_sha, export_season, manifest_hash as _manifest_hash
 from .core.direction_fonts import backup_font_settings, font_name
 from .core.editor_text import editing_text
+from .core.history_backfill import load_backfill_changesets, plan_backfill, report_lines, write_backfill
 from .core.ops import Editor
 from .core.readonly import ReadOnlyEpisode as _QueryEpisode, ReadOnlyProject as _QueryProject
 from .core.render_check import DIRECTIONS, KINDS, RenderCheckError, RenderCheckSettings, check_episode
 from .core.render_origin import SOURCE_TAGS_OFF, effect_from_source, run_source
 from .core.suggest import RULES as SUGGEST_RULES, suggest
 from .core.terms import TERMS_PATH, check_terms, load_terms, term_issue_text
+from .core.text_history import history_writer, text_stamp
+from .core.text_origin import hidden_pieces, is_tracked, original_text
 from .core.time_input import parse_time
 from .core.version_info import version_info
 from .core.workspace import (DOCUMENT_FILE, EPISODE_FILE, FORMAT_PROJECT, PROJECT_FILE, Episode,
@@ -40,6 +44,10 @@ from .core.workspace import (DOCUMENT_FILE, EPISODE_FILE, FORMAT_PROJECT, PROJEC
 from .model.serialize import document_from_json, read_json
 from .model.validate import Report, check_integrity
 from .proc import KillableRun
+
+
+_HISTORY_FILE = "history.jsonl"
+_LANE_LABELS = {"original": "原文", "translation": "译文"}
 
 
 def _source_texts(episode, member):
@@ -54,7 +62,15 @@ def _source_texts(episode, member):
     return texts
 
 
-def _group_record(episode, row, group):
+def _saved_history(episode):
+    return episode.text_history if (episode.dir / _HISTORY_FILE).exists() else None
+
+
+def _text_versions(history, mid):
+    return [record for record in history.versions(mid) if record.get("type") == "text"]
+
+
+def _group_record(episode, row, group, history):
     doc = episode.document
     start, end = doc.group_time(group)
     # A piece hidden by the user is recorded as a comment before/after its member.
@@ -67,10 +83,13 @@ def _group_record(episode, row, group):
     members = []
     for member in doc.members_of(group):
         sources = _source_texts(episode, member)
+        stamp = member.extra.get("text_src")
         members.append({
             "id": member.id, "lane": member.lane, "lang": member.lang, "role": member.role,
             "style": member.style, "layer": member.layer, "start": member.start, "end": member.end,
             "time_src": member_time_sources(member), "pos_src": member.extra.get("pos_src"),
+            "text_src": stamp if isinstance(stamp, dict) else None,
+            "versions": 1 + len(_text_versions(history, member.id)) if history is not None else None,
             "text": editing_text(member),
             "source": sources[0] if len(sources) == 1 else sources or None, "effect": member.effect,
             "effect_from_source": effect_from_source(member, episode.sources), "overrides": member.overrides,
@@ -122,7 +141,9 @@ def _query(args):
         episode = _QueryEpisode.open(project, project.root / entry["path"])
         results = []
         for row, group in _matches(episode, args):
-            results.append(_group_record(episode, row, group))
+            if not results:
+                history = _saved_history(episode)
+            results.append(_group_record(episode, row, group, history))
             if args.search is not None and len(records) + len(results) == args.limit:
                 break
         if results and not args.no_export:
@@ -150,12 +171,15 @@ def _print_group(record):
     print(f"{record['episode']} 第 {record['row']} 行 · {record['group']} · {record['time_text']}"
           f" · {record['kind']} / {record['state']}")
     for member in record["members"]:
-        lane = {"original": "原文", "translation": "译文"}.get(member["lane"], member["lane"])
+        lane = _LANE_LABELS.get(member["lane"], member["lane"])
+        writer = (member["text_src"] or {}).get("by") or "无"
+        versions = f"共 {member['versions']} 版" if member["versions"] is not None else "无修改历史"
         print(f"  {lane} {member['lang']} · {member['id']} · {member['role']} · {member['style']}"
               f" · 图层 {member['layer']} · {member['start']}–{member['end']} ms")
         print(f"    编辑文字 {_json(member['text'])}")
         print(f"    来源原文 {_json(member['source'])}")
         print(f"    时间来源 {_json(member['time_src'])} · 位置来源 {_json(member['pos_src'])}"
+              f" · 文字来源 {writer} · {versions}"
               f" · 隐藏片段 {member['hidden']} · 覆盖项 {_json(member['overrides'])}")
         print(f"    特效 {_json(member['effect'])} · 沿用来源特效 {_json(member['effect_from_source'])}"
               f" · 不用原字幕特效 {_json(member['source_tags_off'])}")
@@ -163,6 +187,132 @@ def _print_group(record):
         print("  导出 ASS")
         for line in record["export"]:
             print(f"    {line}")
+
+
+def _print_history_line(line):
+    print(line.replace("\r", r"\r").replace("\n", r"\n"))
+
+
+def _history(args):
+    project = _QueryProject.open(args.project)
+    entry, = _episodes(project, args.episode)
+    episode = _QueryEpisode.open(project, _status_path(project.root, entry["path"]))
+    if episode.id != entry["id"]:
+        raise ValueError(f"集索引和集文件的 ID 对不上：{episode.id}")
+    doc = episode.document
+    if doc is None or args.row > len(doc.groups):
+        raise ValueError("找不到匹配的字幕组")
+    group = doc.groups[args.row - 1]
+    members = [member for member in doc.members_of(group)
+               if is_tracked(doc, member) and (args.member is None or member.id == args.member)]
+    if args.member is not None and not members:
+        raise ValueError(f"这一行找不到可查修改历史的成员：{args.member}")
+
+    history = _saved_history(episode)
+    versions = [(member, _text_versions(history, member.id) if history is not None else []) for member in members]
+    if args.json:
+        print(_json({"episode": episode.id, "row": args.row, "members": [
+            {"id": member.id, "lane": member.lane, "records": records}
+            for member, records in versions
+        ]}))
+    elif history is None:
+        print("这一集还没有修改历史")
+    else:
+        batches = {record["id"]: record.get("label") for record in history.records
+                   if record.get("type") == "batch" and "id" in record}
+        for member, records in versions:
+            lane = _LANE_LABELS.get(member.lane, member.lane)
+            source, _ = original_text(member, episode.sources,
+                                      (stone for stone in doc.tombstones if stone.member == member.id),
+                                      hidden_pieces(doc, member))
+            print(f"  {lane} {member.lang} · {member.id}")
+            _print_history_line(f"    第 0 版 · 原字幕 · {source or ''}")
+            for number, record in enumerate(records, 1):
+                writer = history_writer(record)
+                batch = batches.get(record.get("batch")) or "-"
+                reason = record.get("reason") or "-"
+                at = (record.get("at") or "")[5:16].replace("T", " ") or "-"
+                _print_history_line(f"    第 {number} 版 · {writer} · {batch} · {reason} · {at} · {record['after']}")
+    return 0
+
+
+def _backfill_report(args, plans, skipped_changesets, written):
+    if args.json:
+        episodes = [{
+            "episode": plan.episode,
+            "intervals": [{"label": item.label, "matched": item.matched, "unmatched": item.unmatched}
+                          for item in plan.intervals],
+            "before_oldest": len(plan.before_oldest),
+            "skipped_backups": [asdict(item) for item in plan.skipped_backups],
+        } for plan in plans]
+        total = {
+            "matched": sum(item["matched"] for ep in episodes for item in ep["intervals"]),
+            "unmatched": sum(item["unmatched"] for ep in episodes for item in ep["intervals"]),
+            "before_oldest": sum(ep["before_oldest"] for ep in episodes),
+        }
+        report = {"episodes": episodes, "total": total,
+                  "skipped_changesets": [asdict(item) for item in skipped_changesets]}
+        if args.write:
+            report["written"] = written
+        print(_json(report))
+        return
+
+    # Keep skipped-file diagnostics in the same positions when the streams are merged.
+    lines = iter(report_lines(plans, written if args.write else None))
+    for plan in plans:
+        for _ in range(len(plan.intervals) + 2):
+            print(next(lines))
+        for item in plan.skipped_backups:
+            print(f"{plan.episode} 跳过备份 {item.path}：{item.reason}", file=sys.stderr)
+    for item in skipped_changesets:
+        print(f"跳过变更单 {item.path}：{item.reason}", file=sys.stderr)
+    for line in lines:
+        print(line)
+
+
+def _history_backfill(args, locks):
+    if args.write:
+        _require_project_closed(locks, args.project, episodes=())
+    project = _QueryProject.open(args.project)
+    entries = _episodes(project, args.episode)
+    episode_ids = tuple(entry["id"] for entry in entries)
+    if args.write:
+        _require_project_closed(locks, project.root, episodes=episode_ids)
+
+    changesets = load_backfill_changesets(args.changesets)
+    prepared = []
+    paths = set()
+    for entry in entries:
+        path = _apply_paths(project, entry, writing=args.write)
+        resolved = path.resolve()
+        if resolved in paths:
+            raise ValueError("多集指向同一目录")
+        paths.add(resolved)
+        original = _episode_files(path) if args.write and (path / DOCUMENT_FILE).is_file() else None
+        episode = _QueryEpisode.open(project, path)
+        if episode.id != entry["id"]:
+            raise ValueError(f"集索引和集文件的 ID 对不上：{episode.id}")
+        if args.write and episode.document is not None and original is None:
+            raise ValueError("核对后集文件已变化，请重新试跑")
+        prepared.append((episode, plan_backfill(episode, changesets), original))
+
+    written, attempted = 0, []
+    if args.write:
+        _require_project_closed(locks, project.root, episodes=episode_ids)
+        try:
+            for episode, plan, original in prepared:
+                if not (plan.before_oldest or any(interval.records for interval in plan.intervals)):
+                    continue
+                _check_episode_files(episode.dir, original)
+                attempted.append((episode.id, episode.dir, {_HISTORY_FILE: original[_HISTORY_FILE]}))
+                written += write_backfill(episode, plan)
+        except Exception as exc:
+            errors = _rollback_episode_files(attempted)
+            message = "回填写入失败" if errors else "回填写入失败，已撤回本次历史文件改动"
+            raise ValueError(" · ".join([message, f"{episode.id}：{exc}", *errors])) from exc
+
+    _backfill_report(args, [plan for _, plan, _ in prepared], changesets.skipped, written)
+    return 0
 
 
 def _status_object(value, label):
@@ -453,11 +603,25 @@ class _ApplyEpisode(_QueryEpisode):
         super().save()
 
 
+@contextmanager
+def _episode_editor(episode, doc, *, writing):
+    editor = Editor(doc, episode.sources, reading_engine_factory=episode.reading_engine)
+    history = episode.text_history if writing else None
+    if history is not None:
+        history.attach(editor)
+    try:
+        yield editor
+    finally:
+        if history is not None:
+            history.detach()
+
+
 def _apply_paths(project, entry, *, writing):
     path = _status_path(project.root, entry["path"])
     if writing:
         root = project.root.resolve()
-        for relative in (Path(), Path(DOCUMENT_FILE), Path(EPISODE_FILE), Path("journal/backups")):
+        for relative in (Path(), Path(DOCUMENT_FILE), Path(EPISODE_FILE), Path(_HISTORY_FILE),
+                         Path("journal/backups")):
             target = path / relative
             if target.resolve() != root / target.relative_to(project.root):
                 raise ValueError(f"集 {entry['id']} 的写入路径经过重定向：{target}")
@@ -466,7 +630,7 @@ def _apply_paths(project, entry, *, writing):
     return path
 
 
-def _apply_report(args, records, backups, saved, *, error=None, rolled_back=True):
+def _apply_report(args, records, backups, saved, *, error=None, rolled_back=True, manual_overwrites=0):
     for record in records:
         if args.human:
             print(f"{record['episode']} 第 {record['row'] or '?'} 行 · {record['group']} · "
@@ -476,7 +640,7 @@ def _apply_report(args, records, backups, saved, *, error=None, rolled_back=True
                   + (f" · {record['reason']}" if record.get("reason") else ""))
         else:
             print(_json(record))
-    failures = sum(row["status"] != "ok" for row in records)
+    failures = sum(row["status"] not in PASSING_STATUSES for row in records)
     info = version_info()
     if error:
         summary = f"写入失败，{'已撤回本次文件改动' if rolled_back else '回滚未完成'} · {error}"
@@ -488,11 +652,21 @@ def _apply_report(args, records, backups, saved, *, error=None, rolled_back=True
         summary = f"试跑通过 · {len(records)} 个字段"
     if args.write:
         summary += f" · 备份 {_json(backups)}"
-    print(f"# {summary} · 版本 {_json(info)}")
+    footer = f"# {summary} · 版本 {_json(info)}"
+    if args.write and not args.human:
+        footer += f" · {_json({'manual_overwrites': manual_overwrites})}"
+    print(footer)
+    if args.write and args.human and manual_overwrites:
+        print(f"{manual_overwrites} 行覆盖了手改")
 
 
 def _episode_files(path):
-    return {name: (path / name).read_bytes() for name in (DOCUMENT_FILE, EPISODE_FILE)}
+    files = {name: (path / name).read_bytes() for name in (DOCUMENT_FILE, EPISODE_FILE)}
+    try:
+        files[_HISTORY_FILE] = (path / _HISTORY_FILE).read_bytes()
+    except FileNotFoundError:
+        files[_HISTORY_FILE] = None
+    return files
 
 
 def _check_episode_files(path, original):
@@ -509,6 +683,9 @@ def _backup_episode(episode, original, label):
 
 
 def _restore_file(path, value):
+    if value is None:
+        path.unlink(missing_ok=True)
+        return
     try:
         if path.read_bytes() == value:
             return
@@ -527,7 +704,7 @@ def _restore_file(path, value):
 
 
 def _rollback_episode_files(attempted):
-    # A save can replace the document before failing to write the episode metadata.
+    # A save can flush history and replace the document before episode metadata is written.
     errors = []
     for eid, path, original in reversed(attempted):
         for name, value in original.items():
@@ -542,7 +719,9 @@ def _apply(args, locks):
     if args.write:
         # Hold the project index steady while resolving episode aliases.
         _require_project_closed(locks, args.project, episodes=())
-    changeset = load_changeset(args.changeset)
+    raw = args.changeset.read_bytes()
+    changeset = parse_changeset(raw.decode("utf-8"))
+    changeset_sha = hashlib.sha256(raw).hexdigest() if args.write else None
     project = _QueryProject.open(args.project)
     batches = {}
     resolved = []
@@ -578,18 +757,25 @@ def _apply(args, locks):
                 raise ValueError("该集没有已保存的文档")
             styles = episode_styles(episode) if any("style" in change.values for change in changes) else None
             configured = episode.settings().get("merge", {}).get("styles")
+            history = _saved_history(episode) if any(
+                "text" in change.values and text_stamp(episode.document.members.get(change.member)).get("by") == "manual"
+                for change in changes
+            ) else None
             loaded[eid] = (episode, original, styles, configured)
         except (OSError, ValueError, KeyError) as exc:
             for change in changes:
                 records_by_change[id(change)] = unavailable_change(change, str(exc), episode=eid)
             continue
         if any(change.requires for change in changes):
-            scratch = Editor(deepcopy(episode.document), episode.sources, reading_engine_factory=episode.reading_engine)
-            rows, written = apply_changes_with_report(scratch, changes, label=changeset.label, episode=eid,
-                                                      styles=styles, role_styles=configured)
-            prepared[eid] = (scratch.doc, written)
+            # This editor produces the staged document that will be saved on success.
+            with _episode_editor(episode, deepcopy(episode.document), writing=args.write) as scratch:
+                rows, written = apply_changes_with_report(
+                    scratch, changes, label=changeset.label, episode=eid, styles=styles, role_styles=configured,
+                    history=history, changeset=changeset, changeset_sha=changeset_sha,
+                )
+                prepared[eid] = (scratch.doc, written, len(scratch.manual_overwrites))
         else:
-            rows = check_changes(episode.document, changes, episode=eid, styles=styles)
+            rows = check_changes(episode.document, changes, episode=eid, styles=styles, history=history)
         offset = 0
         for change in changes:
             end = offset + len(change.expect.keys() | change.values.keys())
@@ -599,11 +785,12 @@ def _apply(args, locks):
                for row in (unavailable_change(change, error) if eid is None else records_by_change[id(change)])]
     backups = {}
     saved = []
-    if any(row["status"] != "ok" for row in records):
+    if any(row["status"] not in PASSING_STATUSES for row in records):
         _apply_report(args, records, backups, saved)
         return 1
 
     backup_label = changeset_backup_label(changeset.label)
+    manual_overwrites = 0
     attempted = []
     eid = None
     try:
@@ -619,16 +806,19 @@ def _apply(args, locks):
                 if not args.write:
                     continue
                 # The staged document passed every wave before any backups were created.
-                episode.document, written = prepared[eid]
+                episode.document, written, overwrites = prepared[eid]
             else:
                 doc = episode.document if args.write else deepcopy(episode.document)
-                editor = Editor(doc, episode.sources, reading_engine_factory=episode.reading_engine)
-                written = apply_changes(editor, changes, label=changeset.label, styles=styles, role_styles=configured)
+                with _episode_editor(episode, doc, writing=args.write) as editor:
+                    written = apply_changes(editor, changes, label=changeset.label, styles=styles, role_styles=configured,
+                                            changeset=changeset, changeset_sha=changeset_sha)
+                    overwrites = len(editor.manual_overwrites)
             if args.write:
                 _check_episode_files(episode.dir, original)
                 attempted.append((eid, episode.dir, original))
                 episode.save()
                 saved.append(eid)
+                manual_overwrites += overwrites
                 for change in batches[eid][1]:
                     for record in records_by_change[id(change)]:
                         key = (record["group"], record["member"], record["field"])
@@ -654,7 +844,7 @@ def _apply(args, locks):
         _apply_report(args, records, backups, saved)
         return 1
 
-    _apply_report(args, records, backups, saved)
+    _apply_report(args, records, backups, saved, manual_overwrites=manual_overwrites)
     return 0
 
 
@@ -694,6 +884,19 @@ def _restore_report(args, eid, backup, diff, result):
     print(f"# {eid} · {result} · 相对备份 {backup.name}，当前{detail} · 版本 {_json(version_info())}")
 
 
+def _same_restore_content(current, target):
+    # Restore keeps the current stamp for unchanged text and assigns a fresh one
+    # for changed text. A snapshot's historical stamp cannot affect this comparison.
+    def without_stamps(doc):
+        return replace(doc, members={
+            mid: replace(member, extra={key: value for key, value in member.extra.items() if key != "text_src"})
+            if "text_src" in member.extra else member
+            for mid, member in doc.members.items()
+        })
+
+    return same_document_content(without_stamps(current), without_stamps(target))
+
+
 def _restore(args, locks):
     if args.write:
         _require_project_closed(locks, args.project, episodes=())
@@ -729,12 +932,13 @@ def _restore(args, locks):
     diff = diff_documents(current, target)
     result = "试跑"
     if args.write:
-        if same_document_content(current, target):
+        if _same_restore_content(current, target):
             result = "文档内容相同，未写入"
         else:
             saved_backup = _backup_episode(episode, original, "还原前")
             episode.document = current
-            Editor(current, episode.sources).restore_document(target)
+            with _episode_editor(episode, current, writing=True) as editor:
+                editor.restore_document(target)
             _require_project_closed(locks, project.root, episodes=episode_ids)
             _check_episode_files(path, original)
             try:
@@ -902,6 +1106,7 @@ def _positive_int(value):
 
 
 def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(description="查询、修改和还原双语字幕工坊工程")
     commands = parser.add_subparsers(dest="command", required=True)
     version = commands.add_parser("version", help="查看版本和源码指纹")
@@ -918,6 +1123,13 @@ def main(argv=None) -> int:
     query.add_argument("--no-export", action="store_true", help="省略导出的 ASS 行")
     query.add_argument("--direction", choices=("traditional", "simplified"), help="覆盖工程的中文导出方向")
     query.add_argument("--limit", type=_positive_int, default=20, help="文字查询最多返回的组数")
+    history = commands.add_parser("history", help="列出一行的文字版本，或从备份回填",
+                                  epilog="从备份和变更单回填请用 history backfill --help。")
+    history.add_argument("project", type=Path, help="包含 subkit-project.json 的 .DuoSub 工程目录")
+    history.add_argument("--episode", required=True, metavar="E", help="集号")
+    history.add_argument("--row", required=True, type=_positive_int, metavar="N", help="列表行号，从 1 开始")
+    history.add_argument("--member", metavar="MID", help="只列出指定成员")
+    history.add_argument("--json", action="store_true", help="输出原始历史记录")
     status = commands.add_parser("status", help="按成品清单检查工程和 ASS")
     status.add_argument("project", type=Path, help="包含 subkit-project.json 的 .DuoSub 工程目录")
     status.add_argument("--manifest", required=True, type=Path, help="成品清单 JSON 文件")
@@ -980,7 +1192,20 @@ def main(argv=None) -> int:
     fonts.add_argument("--fallback", metavar="A,B", help="替换该方向的候选字体列表，以逗号分隔")
     fonts.add_argument("--clear", action="store_true", help="清除该方向的字体设置")
     fonts.add_argument("--write", action="store_true", help="关闭目标工程后备份并写入")
-    args = parser.parse_args(argv)
+    backfill = argparse.ArgumentParser(prog=f"{history.prog} backfill", description="从备份和变更单回填修改历史")
+    backfill.add_argument("project", type=Path, help="包含 subkit-project.json 的 .DuoSub 工程目录")
+    backfill.add_argument("--episode", metavar="E", help="集号，省略时试跑或回填所有集")
+    backfill.add_argument("--changesets", nargs="+", action="extend", type=Path, default=[], metavar="DIR",
+                          help="递归查找变更单的目录，可指定多个")
+    backfill.add_argument("--write", action="store_true", help="关闭目标工程后写入，默认只试跑")
+    backfill.add_argument("--json", action="store_true", help="输出 JSON 报告")
+    backfill.set_defaults(command="history-backfill")
+    if argv[:2] == ["history", "backfill"]:
+        args = backfill.parse_args(argv[2:])
+    elif argv[:3] == ["history", "--json", "backfill"]:
+        args = backfill.parse_args(["--json", *argv[3:]])
+    else:
+        args = parser.parse_args(argv)
 
     if args.command == "version":
         info = version_info()
@@ -992,7 +1217,8 @@ def main(argv=None) -> int:
             print(_json(info))
         return 0
 
-    write_commands = {"apply": (apply, _apply), "restore": (restore, _restore), "fonts": (fonts, _fonts)}
+    write_commands = {"apply": (apply, _apply), "restore": (restore, _restore), "fonts": (fonts, _fonts),
+                      "history-backfill": (backfill, _history_backfill)}
     if args.command in write_commands:
         command, handler = write_commands[args.command]
         locks = set()
@@ -1034,6 +1260,12 @@ def main(argv=None) -> int:
             return _status(args)
         except (OSError, ValueError, KeyError) as exc:
             status.error(str(exc))
+
+    if args.command == "history":
+        try:
+            return _history(args)
+        except (OSError, ValueError, KeyError) as exc:
+            history.error(str(exc))
 
     if args.command == "backups":
         try:

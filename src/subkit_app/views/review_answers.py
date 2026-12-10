@@ -6,7 +6,7 @@ from dataclasses import replace
 import html
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
                                QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMessageBox,
@@ -90,6 +90,7 @@ class EditAnswerDialog(QDialog):
 
 class ReviewAnswersDialog(QDialog):
     help_anchor = "review-answers"
+    manualOverwritten = Signal(int)
 
     def __init__(self, session, items, unreadable, parent):
         super().__init__(parent, Qt.WindowType.Tool)
@@ -249,6 +250,9 @@ class ReviewAnswersDialog(QDialog):
             status = CROSS_BREAK
         if s.decision:
             status = f"{DECISION_NAMES[s.decision]}　{status}"
+        warning = review.text_overwrite_warning(self.session.editor, s)
+        if warning:
+            status = f"{status}　{warning}" if status else warning
         widget.status = QLabel(status)
         widget.status.setTextFormat(Qt.TextFormat.PlainText)
         widget.status.setWordWrap(True)
@@ -308,7 +312,9 @@ class ReviewAnswersDialog(QDialog):
     def accept_one(self, item, new_override=None):
         try:
             s = self.suggestion(item, review.read_answers(self.session.episode.dir))
-            if not self.cross_break(s) and review.apply(self.session.editor, s, new_override=new_override):
+            if not self.cross_break(s) and review.apply(self.session.editor, s, new_override=new_override,
+                                                       approved_by="manual"):
+                self.manualOverwritten.emit(len(self.session.editor.manual_overwrites))
                 self.decide(item, "accepted")
             else:
                 self.refresh()

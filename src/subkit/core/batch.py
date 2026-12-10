@@ -249,8 +249,8 @@ def unused_path(path: Path) -> Path:
     return candidate
 
 
-def _hide_effect_overlap(episode, intervals: list[tuple[int, int]]) -> int:
-    editor = Editor(episode.document, episode.sources)
+def _hide_effect_overlap(episode, intervals: list[tuple[int, int]], *, editor: Editor | None = None) -> int:
+    editor = editor if editor is not None else Editor(episode.document, episode.sources)
     hidden = 0
     covered = []
     for start, end in sorted(intervals):
@@ -277,7 +277,8 @@ def _hide_effect_overlap(episode, intervals: list[tuple[int, int]]) -> int:
         if duration <= 0 or overlap * 2 < duration:
             continue
         length = sum(len(r.text) for r in member.runs if r.kind != "tag")
-        cid = editor.hide_range(member.id, 0, length)
+        with editor.writing(by="tool", tool="批量隐藏重叠歌词"):
+            cid = editor.hide_range(member.id, 0, length)
         if cid:
             hidden += 1
             # Hidden text has no displayed anchor; its automatic readings must not render.
@@ -304,8 +305,8 @@ def _is_interjection_line(text: str) -> bool:
             1 <= len(pieces[0]) <= 3 and all(is_kana(ch) for ch in pieces[0]))
 
 
-def _hide_unpaired_interjections(episode) -> int:
-    editor = Editor(episode.document, episode.sources)
+def _hide_unpaired_interjections(episode, *, editor: Editor | None = None) -> int:
+    editor = editor if editor is not None else Editor(episode.document, episode.sources)
     hidden = 0
     for group in episode.document.groups:
         if group.kind != "dialogue":
@@ -319,7 +320,9 @@ def _hide_unpaired_interjections(episode) -> int:
             continue
         for member in members:
             length = sum(len(r.text) for r in member.runs if r.kind != "tag")
-            if editor.hide_range(member.id, 0, length):
+            with editor.writing(by="tool", tool="批量隐藏语气词"):
+                cid = editor.hide_range(member.id, 0, length)
+            if cid:
                 hidden += 1
                 for aid in [a.id for a in episode.document.annotations.values() if a.member == member.id]:
                     del episode.document.annotations[aid]
@@ -712,9 +715,17 @@ def run_season(season: Path | str, target: Project | Path | str, options: BatchO
                                 for style in family.styles}
             song_overlap = [(ev.start * 10, ev.end * 10) for ev in source.events
                             if ev.is_dialogue and ev.style in kept_song_styles]
-            result.hidden = _hide_effect_overlap(episode, song_overlap) if options.mode == "5.1" else 0
-            if options.hide_unpaired_interjections:
-                result.hidden_interjections = _hide_unpaired_interjections(episode)
+            if options.mode == "5.1" or options.hide_unpaired_interjections:
+                editor = Editor(episode.document, episode.sources)
+                history = episode.text_history
+                history.attach(editor)
+                try:
+                    if options.mode == "5.1":
+                        result.hidden = _hide_effect_overlap(episode, song_overlap, editor=editor)
+                    if options.hide_unpaired_interjections:
+                        result.hidden_interjections = _hide_unpaired_interjections(episode, editor=editor)
+                finally:
+                    history.detach()
             features = None
 
             def audio():

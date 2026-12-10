@@ -83,6 +83,8 @@ class ConversionUI(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         self.window = mw.MainWindow()
+        self.episode.text_history = Mock(has_records=False)
+        self.episode.reset_text_history = Mock()
         self.session = EpisodeSession(self.project, self.episode)
         self.session.request_preview = Mock()
         self.window.project, self.window.session = self.project, self.session

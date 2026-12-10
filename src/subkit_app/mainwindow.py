@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 from datetime import datetime
+from hashlib import sha256
 import json
 import re
 import time
@@ -11,15 +12,18 @@ import traceback
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QEvent, QEventLoop, QObject, QPoint, QSettings, QStandardPaths, Qt, QTimer, QThreadPool, Slot, QUrl
+from PySide6.QtCore import QEvent, QEventLoop, QObject, QPoint, QSettings, QSignalBlocker, QStandardPaths, Qt, QTimer, QThreadPool, Slot, QUrl
 from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QKeySequence, QDesktopServices
-from PySide6.QtWidgets import (QApplication, QComboBox, QDockWidget, QFileDialog, QLabel, QMainWindow, QMessageBox,
-                               QPlainTextEdit, QTextEdit, QLineEdit, QInputDialog, QDialog, QProgressBar, QSplitter, QTabWidget, QToolBar, QToolButton, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBox, QDockWidget, QFileDialog,
+                               QInputDialog, QLabel, QLineEdit, QListWidget, QMainWindow, QMessageBox,
+                               QPlainTextEdit, QProgressBar, QSplitter, QTabWidget, QTextEdit, QToolBar,
+                               QToolButton, QVBoxLayout, QWidget)
 
 from .views.fonts import FontCheckDialog
 from subkit.core.fontcheck import DEFAULT_FONT_LIBRARY, FontLibrary, check_fonts, report_lines
 from subkit.core.convert import K_HINT, dialogue_text, export_stripped_text, plan_conversion, status_text
 from subkit.core.stepping import fully_visible_time, shown_groups
+from subkit.core.text_origin import SAME
 from subkit.core.merge import MergeSettings
 from subkit.core.ops import natural_split_point
 from subkit.audio_match import EpisodeIndex, SearchResult, template_from
@@ -53,7 +57,9 @@ from .views.shift_groups import ShiftGroupsDialog
 from .views.group_times import GroupTimesDialog
 from .views.check_result import CheckResultDialog, reanalyze_text
 from .views.group_editor import GroupEditor
-from .views.group_table import GroupFilter, GroupTable, GroupTableModel, conversion_reasons, set_action_reason, sign_conversion_reason
+from .views.group_table import (BATCH_ONLY, MANUAL_MARK_COLOR, UNKNOWN_MARK_COLOR, GroupFilter,
+                                GroupTable, GroupTableModel, conversion_reasons, set_action_reason,
+                                sign_conversion_reason)
 from .views.autotime import AutoTimeResultDialog, EpisodeAutoProcessDialog, busy as autotime_busy
 from .views.passages import (CATEGORY_NAMES, PassageLibraryDialog, PassagesDialog, RecordPassageDialog,
                              duplicate_choice, passage_name)
@@ -261,6 +267,11 @@ class MainWindow(QMainWindow):
         self.progress.setRange(0, 0)
         self.progress.hide()
         sb = self.statusBar()
+        self.lbl_marks_baseline = QLabel()
+        self.lbl_marks_baseline.setTextFormat(Qt.TextFormat.PlainText)
+        self.lbl_marks_baseline.help_anchor = "text-changes"
+        sb.addPermanentWidget(self.lbl_marks_baseline)
+        self.lbl_marks_baseline.hide()
         self.lbl_dialign = QLabel("")
         self.lbl_dialign.help_anchor = "dialogue-align"
         self.btn_dialign_cancel = QToolButton()
@@ -397,6 +408,8 @@ class MainWindow(QMainWindow):
         self.editor.position.alignmentRequested.connect(self._position_alignment)
         self.editor.position.actionRequested.connect(self._position_row_action)
         self.source.groupRequested.connect(lambda gid: self.select_group(gid, seek=True))
+        self.source.revertRequested.connect(self._revert_text_version)
+        self.source.keepToolRequested.connect(self._keep_tool_version)
         geo = self.settings.value("geometry")
         if geo is not None:
             self.restoreGeometry(geo)
@@ -634,14 +647,24 @@ class MainWindow(QMainWindow):
         marks_menu = self._menu(m, "改动记号", "text-changes")
         list_marks_menu = self._menu(marks_menu, "列表", "text-changes")
         list_marks_group = QActionGroup(list_marks_menu)
-        list_marks_mode = "off" if self.settings.value("marks/list", "all") == "off" else "all"
-        for value, label in (("all", "全部改过的行"), ("off", "不显示")):
-            action = QAction(label, list_marks_menu, checkable=True)
-            action.setProperty("help_anchor", "text-changes")
+        list_marks_modes = ("all", "manual", "off")
+        saved_mode = self.settings.value("marks/list", "all")
+        self._list_marks_mode = saved_mode if saved_mode in list_marks_modes else "all"
+        for mode in list_marks_modes:
+            action = self._act(list_marks_menu, f"view.list_marks_{mode}",
+                               lambda _=False, value=mode: self._set_list_marks(value))
+            action.setCheckable(True)
             list_marks_group.addAction(action)
-            list_marks_menu.addAction(action)
-            action.setChecked(value == list_marks_mode)
-            action.triggered.connect(lambda _=False, mode=value: self._set_list_marks(mode))
+            action.setChecked(mode == self._list_marks_mode)
+        baseline_menu = self._menu(marks_menu, "对比基准", "text-changes")
+        baseline_group = QActionGroup(baseline_menu)
+        self.act_marks_source = self._act(baseline_menu, "view.marks_baseline_source",
+                                         lambda _=False: self._set_marks_baseline(None))
+        self.act_marks_batch = self._act(baseline_menu, "view.marks_baseline_batch", self._choose_marks_baseline)
+        for action in (self.act_marks_source, self.act_marks_batch):
+            action.setCheckable(True)
+            baseline_group.addAction(action)
+        self.act_marks_source.setChecked(True)
         m = self._menu(m, "观剧模式选项", "watch")
         self.act_watch_speaker = self._action("watch.speakers")
         self.act_watch_speaker.setCheckable(True)
@@ -674,11 +697,13 @@ class MainWindow(QMainWindow):
         self.act_watch_pause_border_color = self._action("watch.pause_border_color")
         self.act_watch_pause_border_color.triggered.connect(self._choose_pause_border_color)
         m.addAction(self.act_watch_pause_border_color)
-        from .watch import CHANGE_MARK_COLOR_DEFAULT, CHANGE_MARK_STYLES, FRAME_DEFAULT, PAUSE_BORDER_DEFAULT, ass_rgb
+        from .watch import (CHANGE_MARK_COLOR_DEFAULT, CHANGE_MARK_STYLE_ALIASES, CHANGE_MARK_STYLES, FRAME_DEFAULT,
+                            PAUSE_BORDER_DEFAULT, ass_rgb)
 
         watch_marks_menu = self._menu(m, "改动记号", "text-changes")
         watch_marks_group = QActionGroup(watch_marks_menu)
-        saved_style = self.settings.value("watch/change_marks", "selected")
+        saved_style = self.settings.value("watch/change_marks", "badge")
+        saved_style = CHANGE_MARK_STYLE_ALIASES.get(saved_style, saved_style)
         if saved_style in dict(CHANGE_MARK_STYLES):
             self.watch.change_marks = saved_style
         for style, label in CHANGE_MARK_STYLES:
@@ -816,6 +841,8 @@ class MainWindow(QMainWindow):
         self.act_find_passage = self._act(self.passages_menu, "tools.find_passage", self._find_passages)
         correction = self._menu(m, "原字幕修正", "add-episode")
         self.act_brackets = self._act(correction, "tools.brackets_to_text", self.brackets_to_text)
+        history = self._menu(m, "修改历史", "text-history-backfill")
+        self._act(history, "tools.history_backfill", self._history_backfill).setEnabled(self.session is not None)
         m.addSeparator()
         self._act(m, "tools.tablet", self._tablet_dialog)
         self._act(m, "tools.shortcuts", self._shortcuts_dialog)
@@ -832,9 +859,10 @@ class MainWindow(QMainWindow):
         action.setVisible(self.private_enabled)
         self._act(m, "tools.clear_cache", self._clear_layout_cache)
         self.filter_box = QComboBox()
-        for x in GroupFilter.MODES:
-            self.filter_box.addItem(x)
-        self.filter_box.currentTextChanged.connect(self._set_group_filter)
+        for mode in GroupFilter.MODES:
+            self.filter_box.addItem(mode, mode)
+        self._group_filter_mode = self.filter_box.currentData()
+        self.filter_box.currentIndexChanged.connect(self._set_group_filter)
         tb = QToolBar("主工具栏")
         tb.setObjectName("toolbar_main")
         self.addToolBar(tb)
@@ -1097,7 +1125,7 @@ class MainWindow(QMainWindow):
                   self.remove_episode, self.merge, self.reanalyze,
                   self.change_template, self._passage_library, self._pinyin_settings, self._ruby_settings,
                   self.save, self.import_review_answers, self._autotime, self._check_rendering, self._restore_backup,
-                  self._import_changeset):
+                  self._import_changeset, self._history_backfill):
             if fn in (self.add_episode, self.merge, self.reanalyze):
                 a.setProperty("help_anchor", "add-episode")
             self._episode_actions.append(a)
@@ -1405,6 +1433,7 @@ class MainWindow(QMainWindow):
             "编辑": "编辑字幕组、文字、歌曲类别和位置。",
             "集": "管理本集的原字幕、合并、检查和重复段落。",
             "从工程中移除这一集": "将本集工作文件移到工程内的已移除文件夹，原视频和原字幕不受影响。",
+            "从备份和变更单回填": "按备份和变更单补出开始留痕之前的修改历史，只加记录，不改字幕。",
             "字体库位置": "选择本机 assfonts 字体库，缺字体时显示库内文件位置。",
             "自动导入整季": "把一季字幕导入当前工程，沿用工程模板、加振假名并导出。",
             "私有功能": "显示或隐藏字体库定位等本机私有功能。",
@@ -1517,6 +1546,7 @@ class MainWindow(QMainWindow):
             "使用说明": "打开当前操作对应的使用说明章节。",
             "快捷键一览": "打开使用说明中的完整快捷键一览。",
             "版本记录": "打开使用说明中的版本记录。",
+            "只标手改": "在列表中只标记手改和手改被覆盖的行。",
             "关于双语字幕工坊": "查看程序版本和使用说明路径。",
         }
 
@@ -1550,19 +1580,104 @@ class MainWindow(QMainWindow):
         visit(self.menuBar())
 
     # ================================================================ edit layouts
-    def _set_group_filter(self, mode: str) -> None:
-        if self.proxy is None:
-            return
-        blocked = self.table.blockSignals(True)
+    def _set_group_filter(self, index: int) -> None:
+        mode = self.filter_box.itemData(index)
+        batch_id = None
+        batch_index = self.filter_box.findData(BATCH_ONLY)
+        if mode == BATCH_ONLY:
+            batch = self._choose_history_batch()
+            if batch is None:
+                with QSignalBlocker(self.filter_box):
+                    self.filter_box.setCurrentIndex(self.filter_box.findData(self._group_filter_mode))
+                return
+            batch_id = batch["id"]
+            self.filter_box.setItemText(batch_index, f"只看「{batch['label']}」改的行")
+        elif self._group_filter_mode == BATCH_ONLY:
+            self.filter_box.setItemText(batch_index, BATCH_ONLY)
+        self._group_filter_mode = mode
+        if self.proxy is not None:
+            with QSignalBlocker(self.table):
+                self.proxy.set_mode(mode, batch_id=batch_id)
+
+    def _choose_history_batch(self, *, title: str = BATCH_ONLY, include_pending: bool = False) -> dict | None:
+        history = self.session.episode.text_history if self.session else None
+        batches = history.batches() if history and (include_pending or history.has_history_file) else []
+        if not batches:
+            QMessageBox.information(self, APP_NAME, "这一集还没有按批写入的修改")
+            return None
+
+        dialog = QDialog(self)
+        dialog.help_anchor = "text-changes"
+        dialog.setWindowTitle(title)
+        dialog.resize(440, 260)
+        layout = QVBoxLayout(dialog)
+        choices = QListWidget(dialog)
+        layout.addWidget(choices)
+        for batch in batches:
+            label = batch["label"]
+            writer = batch.get("author") or batch.get("by")
+            at = batch.get("at")
+            try:
+                when = datetime.fromisoformat(at).strftime("%m-%d %H:%M") if isinstance(at, str) else ""
+            except ValueError:
+                when = ""
+            choices.addItem(f"{label} · {writer}" + (f" · {when}" if when else ""))
+        choices.setCurrentRow(0)
+        choices.setFocus()
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("确定")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        app_help.add_help_button(dialog, buttons)
+        layout.addWidget(buttons)
         try:
-            self.proxy.set_mode(mode)
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                return batches[choices.currentRow()]
         finally:
-            self.table.blockSignals(blocked)
+            dialog.deleteLater()
+        return None
+
+    def _choose_marks_baseline(self) -> None:
+        session = self.session
+        # QAction checks the item before opening the picker. Keep the active choice until OK.
+        self._sync_marks_baseline()
+        batch = self._choose_history_batch(title="对比基准", include_pending=True)
+        if batch is not None and self.session is session:
+            self._set_marks_baseline(batch["id"])
+
+    def _set_marks_baseline(self, batch_id: str | None) -> None:
+        session = self.session
+        if session is not None and session.marks.batch_id != batch_id:
+            with QSignalBlocker(self.table):
+                self.proxy.beginFilterChange()
+                session.marks.set_batch(batch_id)
+                self.proxy.endFilterChange(self.proxy.Direction.Rows)
+            self.table.viewport().update()
+            if self.watch_mode and self.watch.change_marks != "off":
+                self.watch.redraw()
+        self._sync_marks_baseline()
+
+    def _sync_marks_baseline(self) -> None:
+        session = self.session
+        batch_id = session.marks.batch_id if session is not None else None
+        if batch_id is None:
+            self.act_marks_source.setChecked(True)
+            self.act_marks_batch.setText(self.action_hub.registry.lookup("view.marks_baseline_batch").text)
+            self.lbl_marks_baseline.clear()
+            self.lbl_marks_baseline.hide()
+            return
+        label = session.episode.text_history.record(batch_id)["label"]
+        self.act_marks_batch.setText(f"「{label}」之前…")
+        self.act_marks_batch.setChecked(True)
+        self.lbl_marks_baseline.setText(f"对比基准：「{label}」之前")
+        self.lbl_marks_baseline.show()
 
     def _set_list_marks(self, mode: str) -> None:
+        self._list_marks_mode = mode
         self.settings.setValue("marks/list", mode)
-        if self.proxy is not None:
-            self.model.show_origin_marks = mode == "all"
+        if self.model is not None:
+            self.model.list_marks_mode = mode
             self.table.viewport().update()
 
     def toggle_karaoke_mode(self) -> None:
@@ -1597,14 +1712,12 @@ class MainWindow(QMainWindow):
                 self._karaoke_previous_layout = self.edit_layout or "video"
                 self.settings.setValue("karaoke/previous_layout", self._karaoke_previous_layout)
             self._karaoke_filter = (self.settings.value("karaoke/previous_filter", "全部") if initial
-                                    else self.filter_box.currentText())
+                                    else self._group_filter_mode)
+            if self._karaoke_filter == BATCH_ONLY:
+                self._karaoke_filter = "全部"
             self.settings.setValue("karaoke/previous_filter", self._karaoke_filter)
-        self.table.blockSignals(True)
         if karaoke or was_karaoke:
             self.filter_box.setCurrentText("只看歌曲" if karaoke else self._karaoke_filter)
-            if self.proxy:
-                self.proxy.set_mode(self.filter_box.currentText())
-        self.table.blockSignals(False)
         self.filter_box.setEnabled(not karaoke)
         self.wave_panel.set_karaoke_mode(karaoke)
         self.editor.set_karaoke_mode(karaoke)
@@ -2063,8 +2176,7 @@ class MainWindow(QMainWindow):
             app_help.add_help_button(dialog)
             dialog.exec()
             if dialog.clickedButton() is recover:
-                ep.document = document
-                ep.recovered = True
+                ep.accept_autosave(document)
             elif dialog.clickedButton() is discard:
                 ep.discard_autosave(stamp)
         except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -2092,19 +2204,24 @@ class MainWindow(QMainWindow):
         s.saved.connect(self._on_session_saved)
         s.saveStateChanged.connect(self._on_save_state_changed)
         self._update_save_state()
+        history = s.episode.text_history
         self.model = GroupTableModel(ep.document, languages=self.project.languages,
-                                     character_book=s.editor.character_book, origins=s.origins)
-        self.model.show_origin_marks = self.settings.value("marks/list", "all") != "off"
+                                     character_book=s.editor.character_book, origins=s.origins, history=history,
+                                     marks=s.marks)
+        self.model.list_marks_mode = self._list_marks_mode
         self._recent_speakers = []
         self.proxy = GroupFilter()
         self.proxy.setSourceModel(self.model)
-        self.proxy.set_mode(self.filter_box.currentText())
+        self.proxy.set_mode(self._group_filter_mode)
         self.table.setModel(self.proxy)
+        self._sync_marks_baseline()
         self.table.setup_columns()
         self.wave_panel.set_hint_context(self.project)
         self.wave.set_document(ep.document)
         self.editor.origins = s.origins
-        self.source.set_data(ep.document, ep.sources, origins=s.origins, languages=self.project.languages)
+        self.editor.text_history = history
+        self.source.set_data(ep.document, ep.sources, origins=s.origins, languages=self.project.languages,
+                             history=history)
         s.request_preview()
         first_kind = "song" if self.edit_layout == "karaoke" else "dialogue"
         first = next((g for g in ep.document.groups if g.kind == first_kind), None)
@@ -2198,8 +2315,12 @@ class MainWindow(QMainWindow):
         self.settings.sync()
 
     def _on_session_saved(self) -> None:
-        if self.sender() is self.session:
-            self._remember_episode_position()
+        session = self.session
+        if session is None or self.sender() is not session:
+            return
+        self._remember_episode_position()
+        if not session.dirty and session.episode.text_history.has_history_file:
+            self._refresh_text_history(self.current_gid)
 
     def _restore_episode_position(self) -> None:
         key = f"last_position/{self.session.project.data['id']}/{self.session.episode.id}"
@@ -2262,7 +2383,7 @@ class MainWindow(QMainWindow):
         self.action_hub.action("project.terms").setEnabled(self.project is not None and self._episode_job is None)
         self.action_hub.action("file.render_check").setEnabled(
             self.project is not None and self._episode_job is None and self._render_check_job is None)
-        for action in ("file.restore_backup", "file.import_changeset"):
+        for action in ("file.restore_backup", "file.import_changeset", "tools.history_backfill"):
             self.action_hub.action(action).setEnabled(self.session is not None and self._episode_job is None)
         title = APP_NAME
         if self.project:
@@ -2316,7 +2437,9 @@ class MainWindow(QMainWindow):
             return False
         try:
             if answer == QMessageBox.StandardButton.Discard:
-                (self.session.episode.dir / "journal" / "autosave.json").unlink(missing_ok=True)
+                journal = self.session.episode.dir / "journal"
+                (journal / "autosave.json").unlink(missing_ok=True)
+                (journal / "history-autosave.jsonl").unlink(missing_ok=True)
             else:
                 self.watch.finish_transform(apply=False)
                 self.session.save()
@@ -2376,6 +2499,9 @@ class MainWindow(QMainWindow):
             self.session.close()
             self.session.disconnect(self)
         self.session = None
+        self._sync_marks_baseline()
+        if self._group_filter_mode == BATCH_ONLY:
+            self.filter_box.setCurrentText("全部")
         self._pending_split_cursor = None
         self._pending_position_seek = None
         self._restored_position_time = None
@@ -2398,6 +2524,7 @@ class MainWindow(QMainWindow):
         self.table.setModel(None)
         self.model = self.proxy = None
         self.editor.origins = None
+        self.editor.text_history = None
         self.editor.set_group(None, None, None, None)
         self.source.set_data(None, {})
         self.source.show_group(None)
@@ -2658,6 +2785,23 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, APP_NAME, f"{msg}\n旧的分析结果已备份在 sources 文件夹。\n"
                                 "接下来重新合并这一集，新的分析才会进入工作文档（旧文档会先备份）。")
         self._offer_merge(ep)
+
+    def _history_backfill(self) -> None:
+        if self.session is None or self._episode_job is not None:
+            return
+        from .views.history_backfill import HistoryBackfillDialog
+
+        dialog = HistoryBackfillDialog(self.session, self.settings, self)
+        dialog.written.connect(self._on_history_backfill_written)
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
+
+    def _on_history_backfill_written(self, written: int) -> None:
+        self.session.marks.invalidate()
+        self._refresh_text_history(self.current_gid, all_groups=True)
+        self.statusBar().showMessage(f"已写入 {written} 条回填记录" if written else "没有新的回填记录", 6000)
 
     def brackets_to_text(self) -> None:
         """Older episodes: readings taken from katakana in brackets (眷属(ファミリア)) — the bracket goes back into
@@ -2992,6 +3136,7 @@ class MainWindow(QMainWindow):
                 previous.close()
                 previous.deleteLater()
             dialog = ReviewAnswersDialog(self.session, chooser.items, chooser.unreadable, self)
+            dialog.manualOverwritten.connect(self._show_manual_overwrites)
             self._review_answers_dialog = dialog
             dialog.show()
             dialog.raise_()
@@ -3249,18 +3394,24 @@ class MainWindow(QMainWindow):
         if not self._jump_tool_group(gid):
             self.statusBar().showMessage("找不到这一组字幕", 6000)
 
+    def _show_manual_overwrites(self, count: int) -> None:
+        if count:
+            self.statusBar().showMessage(f"{count} 行覆盖了你的手改（筛选：手改被覆盖）", 8000)
+
     def _import_changeset(self) -> None:
         session = self.session
         if session is None or self._episode_job is not None or self._closing:
             return
-        from subkit.core.changeset import load_changeset
+        from subkit.core.changeset import parse_changeset
         from .views.changeset_review import ChangesetReviewDialog
 
         path, _ = QFileDialog.getOpenFileName(self, "导入变更单（逐条批准）", "", "变更单 (*.json)")
         if not path or session is not self.session or self._episode_job is not None or self._closing:
             return
         try:
-            dialog = ChangesetReviewDialog(session, load_changeset(Path(path)), self)
+            raw = Path(path).read_bytes()
+            dialog = ChangesetReviewDialog(session, parse_changeset(raw.decode("utf-8")), self,
+                                           changeset_sha=sha256(raw).hexdigest())
         except (OSError, ValueError) as exc:
             self._help_message("changeset", QMessageBox.warning, APP_NAME, f"无法导入变更单：{exc}")
             return
@@ -3270,6 +3421,7 @@ class MainWindow(QMainWindow):
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         dialog.finished.connect(self._close_changeset_review)
         dialog.jumpRequested.connect(self._jump_changeset)
+        dialog.manualOverwritten.connect(self._show_manual_overwrites)
         dialog.show()
         dialog.raise_()
         dialog.activateWindow()
@@ -3420,6 +3572,43 @@ class MainWindow(QMainWindow):
             self.dock_source.show()
             self.dock_source.raise_()
 
+    def _revert_text_version(self, member_id: str, record_id: str) -> None:
+        session = self.session
+        if session is None:
+            return
+        result = None
+
+        def revert() -> None:
+            nonlocal result
+            result = session.editor.revert_text(member_id, record_id or None, history=session.episode.text_history)
+
+        if self._edit(revert) and result.message:
+            self.statusBar().showMessage(result.message, 8000)
+            if self.watch_mode:
+                self.player.message(result.message, 2500)
+
+    def _keep_tool_version(self, member_id: str, record_id: str) -> None:
+        session = self.session
+        if session is None or self._episode_job is not None:
+            return
+        member = session.doc.members.get(member_id)
+        if member is None:
+            return
+        try:
+            session.acknowledge_text_version(member_id, record_id)
+        except OSError as exc:
+            QMessageBox.warning(self, APP_NAME, f"保存修改历史失败：{exc}")
+            return
+        self._refresh_text_history(member.group)
+
+    def _refresh_text_history(self, gid: str | None, *, all_groups: bool = False) -> None:
+        gids = {group.id for group in self.session.doc.groups} if all_groups else ({gid} if gid else set())
+        self.model.refresh_groups(gids)
+        if gid and self.current_gid == gid and self.model.row_of(gid) >= 0:
+            self._refresh_group_panels(self.session.doc.group(gid))
+        if self.watch_mode and self.watch.change_marks != "off":
+            self.watch.redraw()
+
     def _refresh_group_panels(self, g: Group) -> None:
         doc = self.session.doc
         if not self.watch_mode or self.editor.isVisible():
@@ -3534,8 +3723,9 @@ class MainWindow(QMainWindow):
         if not chosen.isValid():
             return
         color = ass_rgb(chosen.name())
-        if color in (self.watch.frame_color, DRAG_COLOR, self.watch.pause_border_color):
-            message = "这个颜色和字幕外框、拖动预览或画面边框的颜色相同，请换一个。"
+        if color in (self.watch.frame_color, DRAG_COLOR, self.watch.pause_border_color,
+                     ass_rgb(MANUAL_MARK_COLOR), ass_rgb(UNKNOWN_MARK_COLOR)):
+            message = "这个颜色和字幕外框、拖动预览、画面边框或手改／来源不详记号的颜色相同，请换一个。"
             if self.watch_mode:
                 self.player.message(message)
             else:
@@ -3815,21 +4005,34 @@ class MainWindow(QMainWindow):
         waveform does not pop up for it (that read as falling back to F10)."""
         if self._typing() or not self.session:
             return
-        if d < 0 and self._just_played_gid():
+        session = self.session
+        doc = session.doc
+        changed_only = self.watch_mode and self.act_watch_step_changed.isChecked()
+        manual_only = changed_only and self._list_marks_mode == "manual"
+        restrict_replay = changed_only and (manual_only or session.marks.batch_id is not None)
+        replay_gid = self._just_played_gid() if d < 0 else None
+        if replay_gid and not restrict_replay:
             self._play_key("S")                        # ← between groups replays the group just played
             return
-        doc = self.session.doc
         # Only groups with text to show (as 逐段播放 and the tablet): a hidden, blank or drawing-only group has nothing
         # to show, and an emptied group has no time at all — ← onto one (巌窟王 E05) jumped back to 0:00.  Judged
         # by the document, so a group added a moment ago counts before the preview has caught up.
-        changed_only = self.watch_mode and self.act_watch_step_changed.isChecked()
         kinds = ("dialogue", "sign") if changed_only else ("dialogue", "song")
         groups = shown_groups((g for g in doc.groups if g.kind in kinds), doc.members)
-        if changed_only:
-            groups = [g for g in groups if self.session.origins.group_status(g.id) is not None]
-        elif not groups:
-            return
+        if manual_only:
+            history = session.editor.history.recorder
+            groups = [] if history is None else [
+                g for g in groups if any(session.marks.status(mid) != SAME
+                                         and history.mark_state(doc.members[mid]) in ("manual", "manual_overwritten")
+                                         for mid in g.members)]
+        elif changed_only:
+            groups = [g for g in groups if session.marks.group_status(g.id) is not None]
         ids = [g.id for g in groups]
+        if replay_gid in ids:
+            self._play_key("S")
+            return
+        if not changed_only and not ids:
+            return
         if self.current_gid in ids:
             i = ids.index(self.current_gid) + d
         elif changed_only and self.current_gid:
@@ -4193,17 +4396,19 @@ class MainWindow(QMainWindow):
         self._refresh_k()
         self.statusBar().showMessage(status_text(plan), 6000)
 
-    def _edit(self, fn) -> bool:
+    def _edit(self, fn, *, device: str | None = None) -> bool:
         if self._episode_job is not None:
             return False
         if not self.session:
             return False
-        if getattr(self.session.editor.history, "_active", None) is not None:
-            fn()
-            return True
+        editor = self.session.editor
+        active = getattr(editor.history, "_active", None) is not None
         try:
-            fn()
+            with editor.writing(by="manual", tool="DuoSub", device=device):
+                fn()
         except Exception as exc:
+            if active:
+                raise
             self.statusBar().showMessage(f"操作失败：{exc}", 8000)
             if self.watch_mode:
                 self.player.message(f"操作失败：{exc}", 2500)
@@ -4314,8 +4519,8 @@ class MainWindow(QMainWindow):
 
         self._edit(apply)
 
-    def _on_text(self, mid: str, text: str) -> None:
-        self._edit(lambda: self.session.editor.replace_editor_text(mid, text, manual=True))
+    def _on_text(self, mid: str, text: str, *, device: str | None = None) -> None:
+        self._edit(lambda: self.session.editor.replace_editor_text(mid, text, manual=True), device=device)
 
     def _add_language_text(self, gid, lane, text):
         self._apply_missing_language({gid: text}, lane)
@@ -4394,7 +4599,8 @@ class MainWindow(QMainWindow):
         try:
             styles = self.session.episode.settings().get("merge", {}).get("styles")
             okay = self._edit(lambda: inserted.append(adopt(self.session.editor, context["gid"], candidate,
-                text, start, end, context["dialog"].result, languages=self.project.languages, styles=styles)))
+                text, start, end, context["dialog"].result, languages=self.project.languages, styles=styles,
+                approved_by="manual")))
             if not okay or not inserted:
                 if hasattr(context["dialog"], "status"):
                     context["dialog"].status.setText(self.statusBar().currentMessage() or "未能补入原文，请核对内容和时间。")

@@ -236,6 +236,7 @@ class WindowHubTests(unittest.TestCase):
             "episode.reanalyse": "reanalyze", "episode.source_copies": "_source_copies",
             "episode.tablet_preview": "_tablet_preview_video",
             "episode.video_links": "_video_links", "tools.brackets_to_text": "brackets_to_text",
+            "tools.history_backfill": "_history_backfill",
             "tools.check": "check", "tools.check_fonts": "check_episode_fonts",
             "tools.font_library": "_choose_font_library", "tools.check_selfref": "check_self_references",
             "tools.export_review": "export_review", "tools.import_review": "import_review_answers",
@@ -245,6 +246,7 @@ class WindowHubTests(unittest.TestCase):
             "watch.frame_color": "_choose_frame_color", "view.dock_reset": "_dock_panels_right",
             "watch.pause_border_color": "_choose_pause_border_color",
             "watch.change_mark_color": "_choose_change_mark_color",
+            "view.marks_baseline_batch": "_choose_marks_baseline",
             "display.punctuation": "_open_punctuation_menu", "display.replacements": "_open_replacements",
             "help.manual": "show_help", "help.about": "show_about", "view.karaoke": "toggle_karaoke_mode",
         }
@@ -255,6 +257,10 @@ class WindowHubTests(unittest.TestCase):
             "view.watch_full": ("_watch_key", (False,)), "view.watch_timing": ("_watch_key", (True,)),
             "time.unify_original": ("_unify_lane_times", ("original",)),
             "time.unify_translation": ("_unify_lane_times", ("translation",)),
+            "view.list_marks_all": ("_set_list_marks", ("all",)),
+            "view.list_marks_manual": ("_set_list_marks", ("manual",)),
+            "view.list_marks_off": ("_set_list_marks", ("off",)),
+            "view.marks_baseline_source": ("_set_marks_baseline", (None,)),
         }
         for key in ("head_to_prev", "tail_to_next", "take_from_prev", "take_from_next"):
             routed["group." + key] = ("_move", (key,))

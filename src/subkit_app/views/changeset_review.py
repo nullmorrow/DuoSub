@@ -13,8 +13,8 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDialog, QDialog
                                QLabel, QTableView, QVBoxLayout)
 
 from subkit.ass.timefmt import cs_to_ass
-from subkit.core.changeset import (ChangesetError, apply_changes, changeset_backup_label, check_change,
-                                   episode_styles, unavailable_change, validate_dependency_episodes)
+from subkit.core.changeset import (PASSING_STATUSES, ChangesetError, apply_changes, changeset_backup_label,
+                                   check_change, episode_styles, unavailable_change, validate_dependency_episodes)
 from subkit.core.workspace import now, select_episode_entries
 from subkit.model.serialize import read_json, write_json_atomic
 
@@ -118,10 +118,13 @@ class _ReviewRows(QAbstractTableModel):
 class ChangesetReviewDialog(QDialog):
     help_anchor = "changeset"
     jumpRequested = Signal(str)
+    manualOverwritten = Signal(int)
 
-    def __init__(self, session, changeset, parent=None):
+    def __init__(self, session, changeset, parent=None, *, changeset_sha=None):
         super().__init__(parent)
         self.session = session
+        self.changeset = changeset
+        self.changeset_sha = changeset_sha
         self.label = changeset.label
         episode = session.episode
         self.changes = _episode_changes(changeset, episode)
@@ -201,6 +204,7 @@ class ChangesetReviewDialog(QDialog):
 
     def refresh(self):
         doc = self.session.doc
+        history = self.session.episode.text_history
         self._stale.clear()
         self._blocked.clear()
         rows = []
@@ -212,8 +216,9 @@ class ChangesetReviewDialog(QDialog):
         starts = {}
         for number, (change, fingerprint) in enumerate(zip(self.changes, self.fingerprints)):
             records = (unavailable_change(change, styles_error) if styles_error and "style" in change.values
-                       else check_change(doc, change, styles=styles))
-            error = self._apply_errors.get(number) or next((r["message"] for r in records if r["status"] != "ok"), "")
+                       else check_change(doc, change, styles=styles, history=history))
+            error = self._apply_errors.get(number) or next(
+                (r["message"] for r in records if r["status"] not in PASSING_STATUSES), "")
             decision = self.decisions.get(fingerprint)
             dependency = self._dependency_status(change) if decision is None else ""
             if dependency:
@@ -222,6 +227,8 @@ class ChangesetReviewDialog(QDialog):
             if stale:
                 self._stale.add(number)
             status = _DECISION_NAMES[decision] if decision else dependency or ("已过时" if stale else "待确认")
+            if not error and any(record["status"] == "warning" for record in records):
+                status += " · 手改"
             if change.group not in starts:
                 try:
                     group = doc.group(change.group)
@@ -241,8 +248,10 @@ class ChangesetReviewDialog(QDialog):
                          _field_text(field, record["expected"]) if field in change.expect else "—",
                          _field_text(field, current) if current_known else "—",
                          _field_text(field, record["new"]) if field in change.values else "—", reason, status)
-                rows.append((number, str(change.id) if index == 0 else "", cells, stale,
-                             dependency or record["message"] or error))
+                message = dependency or record["message"] or error
+                if dependency and record["status"] == "warning":
+                    message = f"{dependency}。{record['message']}"
+                rows.append((number, str(change.id) if index == 0 else "", cells, stale, message))
         self.model.update_rows(rows)
         self._update_buttons()
 
@@ -284,15 +293,16 @@ class ChangesetReviewDialog(QDialog):
         def approve(_tx):
             # Its requirements were resolved against this dialog's persisted decisions.
             apply_changes(session.editor, (replace(change, requires=()),), label=self.label, styles=styles,
-                          role_styles=session.episode.settings().get("merge", {}).get("styles"))
+                          role_styles=session.episode.settings().get("merge", {}).get("styles"), approved_by="manual",
+                          changeset=self.changeset, changeset_sha=self.changeset_sha)
             self._record(number, "approved")
 
         self.message.hide()
         try:
             with session.lock:
                 styles = self._styles((change,))
-                for record in check_change(session.doc, change, styles=styles):
-                    if record["status"] != "ok":
+                for record in check_change(session.doc, change, styles=styles, history=session.episode.text_history):
+                    if record["status"] not in PASSING_STATUSES:
                         raise change.error(record["field"], record["message"])
                 if not self._backed_up:
                     session.episode.backup_document(session.doc, changeset_backup_label(self.label))
@@ -304,6 +314,8 @@ class ChangesetReviewDialog(QDialog):
                 self._apply_errors[number] = exc.detail
             self._show_error(exc)
             self.refresh()
+        else:
+            self.manualOverwritten.emit(len(session.editor.manual_overwrites))
 
     def _reject(self):
         number = self._selected()
